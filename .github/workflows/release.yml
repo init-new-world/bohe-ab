@@ -3,7 +3,6 @@ name: Publish GitHub Release
 on:
   push:
     tags: ['v*']
-    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
@@ -11,39 +10,39 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/') ||
-      startsWith(github.event.head_commit.message, 'Publish signed tag ')
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.tag.outputs.release_tag }}
     steps:
-      - name: Select an existing version tag
+      - name: Select and validate version tag
+        id: tag
         env:
           REQUESTED: ${{ inputs.tag }}
-          MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           tag="$GITHUB_REF_NAME"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             tag="$REQUESTED"
-          elif [[ "$GITHUB_REF_TYPE" == branch ]]; then
-            tag="${MESSAGE#Publish signed tag }"
-            tag="${tag%%$'\n'*}"
           fi
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Invalid tag: $tag" >&2
+            exit 1
+          }
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ steps.tag.outputs.release_tag }}
           persist-credentials: false
-      - name: Check tag and run offline tests
+      - name: Check version and run offline tests
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          version=$(python3 -c 'import bohe_ab; print(bohe_ab.__version__)')
           test "v$version" = "$RELEASE_TAG"
           python3 -m unittest -v
       - name: Build distributions and test the installed command
@@ -58,18 +57,48 @@ jobs:
           export UV_TOOL_DIR="$RUNNER_TEMP/tools" UV_TOOL_BIN_DIR="$RUNNER_TEMP/bin"
           uv tool install --offline ./*.whl
           test "$("$UV_TOOL_BIN_DIR/bohe-ab" --version)" = "bohe-ab ${RELEASE_TAG#v}"
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  github-release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Verify checksums
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
       - name: Publish wheel, source and checksums
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
         run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; skipping GitHub Release creation."
+            exit 0
+          fi
           wheel=$(basename dist/*.whl)
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$wheel"
+          git_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           薄荷记账 Android 版 .ab 备份离线解析器。支持格式 2 / 3 / 52，报表使用人民币本位币。Python 3.11+，无第三方运行依赖。
 
           ### 用 uv 安装
 
               uv tool install $url
+              # 或直接从 Git 仓库安装
+              uv tool install git+$git_url
               bohe-ab --version
               bohe-ab "backup.ab" --check
 
@@ -79,5 +108,33 @@ jobs:
 
           SHA256SUMS 包含 wheel 和 Python 源码包的 SHA-256 校验值。
           EOF
-          gh release create "$RELEASE_TAG" --verify-tag --title "bohe-ab $RELEASE_TAG" \
-            --notes-file "$RUNNER_TEMP/notes.md" dist/*.whl dist/*.tar.gz dist/SHA256SUMS
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "bohe-ab $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md" \
+            dist/*.whl dist/*.tar.gz dist/SHA256SUMS
+
+  pypi-publish:
+    needs: build
+    if: vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/bohe-ab
+    permissions:
+      id-token: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Verify checksums
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Publish to PyPI via Trusted Publishing
+        run: |
+          python3 -m venv "$RUNNER_TEMP/publisher"
+          source "$RUNNER_TEMP/publisher/bin/activate"
+          echo 'uv==0.13.17 --hash=sha256:e7e1c02b0855c86a7c13c35eaf41392b81d94de407e325d34a3e1ab733edfc32' > "$RUNNER_TEMP/uv.txt"
+          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/uv.txt"
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/*.whl dist/*.tar.gz

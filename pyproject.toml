@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bohe-ab"
-version = "0.1.1"
+dynamic = ["version"]
 description = "Read Bohe (薄荷记账) .ab backups offline and export SQLite, CSV, JSON or JSONL"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -21,3 +21,6 @@ bohe-ab = "bohe_ab:main"
 
 [tool.setuptools]
 py-modules = ["bohe_ab"]
+
+[tool.setuptools.dynamic]
+version = {attr = "bohe_ab.__version__"}

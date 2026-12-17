@@ -94,6 +94,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), self.raw)
         self.cli("--extract", dest, success=False)
 
+    def test_version(self):
+        self.assertRegex(bohe_ab.__version__, r"^\d+\.\d+\.\d+$")
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", bohe_ab.__file__, "--version"],
+            capture_output=True, encoding="utf-8", check=True,
+        )
+        self.assertEqual(result.stdout, f"bohe-ab {bohe_ab.__version__}\n")
+
     def test_invalid_backups(self):
         for options in ({"version": 99}, {"journal": b"busy"}, {"wrong_balance": True}):
             with self.subTest(options=options):

@@ -6,10 +6,13 @@ Offline Python CLI for Bohe bookkeeping backups. No runtime dependencies or netw
 
 ## 快速开始
 
-从 [GitHub Release](https://github.com/init-new-world/bohe-ab/releases/tag/v0.1.1) 安装预构建的 wheel。需要 [uv](https://docs.astral.sh/uv/getting-started/installation/)，无需克隆仓库。当前通过 GitHub 分发，请使用完整的 wheel 链接。
+从 [GitHub Release](https://github.com/init-new-world/bohe-ab/releases/tag/v0.1.2) 安装预构建的 wheel，或直接从 GitHub 仓库通过 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装。无需手动配置虚拟环境。
 
 ```sh
-uv tool install https://github.com/init-new-world/bohe-ab/releases/download/v0.1.1/bohe_ab-0.1.1-py3-none-any.whl
+uv tool install https://github.com/init-new-world/bohe-ab/releases/download/v0.1.2/bohe_ab-0.1.2-py3-none-any.whl
+# 或直接从 Git 仓库安装最新提交（需要 Git）
+uv tool install git+https://github.com/init-new-world/bohe-ab.git
+
 bohe-ab --version
 bohe-ab "backup.ab" --check
 bohe-ab "backup.ab" --summary
@@ -18,10 +21,12 @@ bohe-ab "backup.ab" --summary
 也可以用 `uvx` 临时运行，适合脚本和 Agent。
 
 ```sh
-uvx --from https://github.com/init-new-world/bohe-ab/releases/download/v0.1.1/bohe_ab-0.1.1-py3-none-any.whl bohe-ab "backup.ab" --summary
+uvx --from https://github.com/init-new-world/bohe-ab/releases/download/v0.1.2/bohe_ab-0.1.2-py3-none-any.whl bohe-ab "backup.ab" --summary
+# 或直接从 Git 仓库临时运行
+uvx --from git+https://github.com/init-new-world/bohe-ab.git bohe-ab "backup.ab" --summary
 ```
 
-如果终端提示找不到命令，运行 `uv tool update-shell` 并重新打开终端。升级时可用 `uv tool install --reinstall` 加上新版 wheel 链接。每个版本的下载页都附有 SHA256SUMS。
+如果终端提示找不到命令，运行 `uv tool update-shell` 并重新打开终端。升级时可用 `uv tool install --reinstall` 加上新版 wheel 或 Git 链接。每个版本的下载页都附有 SHA256SUMS。
 
 ### 直接运行或从源码安装
 
