@@ -21,11 +21,11 @@ from decimal import Decimal, ROUND_HALF_UP
 DB_PATH = "data/work/account_book_work.db"
 VERSIONS = {"dataDirVersion": 2, "accountBookVersion": 3, "workDatabaseVersion": 52}
 SCALE = 1_000_000
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 SUBCOMMANDS = {
     "info", "verify", "extract", "transactions", "accounts",
-    "categories", "summary", "query", "latest", "export",
+    "categories", "summary", "query", "latest", "export", "help",
 }
 TYPE_ALIASES = {"1": 1, "2": 2, "3": 3, "expense": 1, "income": 2, "transfer": 3}
 PERIODS = (
@@ -974,38 +974,203 @@ def default_out_dir():
     return Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "BoheAB"
 
 
+AGENT_GUIDE = {
+    "commands_aliases": ["bohe", "bohe-ab"],
+    "engineering": {
+        "offline": True,
+        "read_only": True,
+        "stdout": "machine-readable JSON/JSONL/CSV or help text",
+        "stderr": "diagnostics on error (non-zero exit code)",
+        "in_memory_decode": True,
+        "snapshot_semantics": "each .ab file is a full snapshot; export is SHA-256 idempotent",
+    },
+    "conventions": {
+        "amount_unit": "*_micro fields are integer millionths of currency unit (divide by scale=1_000_000 for yuan)",
+        "transaction_types": {"1": "expense", "2": "income", "3": "transfer"},
+        "expense_sign": "expenses are negative in base_micro; positive type=1 rows are expense offsets (refunds/reimbursements)",
+        "included_filter": "summary reports count rows where recorded=1 AND hidden=0; transactions returns all rows unless --included-only is set",
+        "date_fields": {
+            "day": "accounting date YYYY-MM-DD (nYear, nMonth+1, nDay)",
+            "stat_month": "statistics month YYYY-MM (nStatYear, nStatMonth+1)",
+        },
+        "privacy": "transactions and --db analysis omit sensitive note/address/coordinates; use --db raw or extract only when explicitly needed",
+    },
+    "date_filters": {
+        "mutually_exclusive_selectors": ["--day/--date", "--month", "--year", "--from/--to", "--last", "--period"],
+        "last_units": ["Nd (days)", "Nw (weeks)", "Nm (months)", "Ny (years)"],
+        "periods": list(PERIODS),
+        "as_of": "anchor date YYYY-MM-DD or 'latest' (uses latest transaction day in backup) for --last/--period",
+        "date_field": ["day (default)", "stat-month (only month/quarter/year selectors)"],
+    },
+    "databases": {
+        "analysis": {
+            "tables": ["metadata", "categories", "accounts", "transactions", "links"],
+            "views": {
+                "included": "transactions where recorded=1 AND hidden=0",
+                "monthly": "monthly income/gross_expense/offset/expense/net/transfer_rows",
+                "category_monthly": "monthly category breakdown",
+                "account_entries": "per-account cash flow entries (includes transfers)",
+                "account_flows": "account_entries matched to accounts",
+                "unresolved_accounts": "account_entries with unmatched account_id",
+                "account_check": "reconciliation diff against Account cache",
+                "category_check": "reconciliation diff against Category cache",
+            },
+        },
+        "raw": {
+            "note": "use --db raw in query to read original Bohe SQLite tables",
+            "tables": list(RAW_TABLES),
+        },
+    },
+    "examples": [
+        {"goal": "Inspect backup metadata and date range", "command": "bohe info backup.ab"},
+        {"goal": "Verify checksum, integrity, and ledger reconciliation", "command": "bohe verify backup.ab"},
+        {"goal": "Read transactions for one day", "command": "bohe transactions backup.ab --day 2026-03-15 --format json"},
+        {"goal": "Analyze last 3 months by parent category", "command": "bohe summary backup.ab --last 3m --as-of latest --group-by parent-category"},
+        {"goal": "Summarize last week by day", "command": "bohe summary backup.ab --period last-week --as-of latest --group-by day"},
+        {"goal": "Query monthly view with SQL", "command": "bohe query backup.ab \"SELECT month, net_micro/1e6 AS net FROM monthly ORDER BY month DESC LIMIT 6\""},
+        {"goal": "Fetch this guide as JSON for AI agents", "command": "bohe help --json"},
+    ],
+}
+
+
+def introspect_parser(subparser, summary):
+    positionals = []
+    options = []
+    for action in subparser._actions:
+        if isinstance(action, argparse._HelpAction):
+            continue
+        default = None if action.default is argparse.SUPPRESS else (
+            str(action.default) if isinstance(action.default, Path) else action.default
+        )
+        choices = list(action.choices) if action.choices is not None else None
+        entry = {
+            "dest": action.dest,
+            "required": bool(action.required),
+            "default": default,
+            "choices": choices,
+            "metavar": action.metavar,
+            "help": action.help,
+        }
+        if action.option_strings:
+            entry["flags"] = list(action.option_strings)
+            options.append(entry)
+        else:
+            entry["name"] = action.dest
+            entry["nargs"] = action.nargs
+            positionals.append(entry)
+    return {
+        "summary": summary,
+        "usage": subparser.format_usage().strip(),
+        "positionals": positionals,
+        "options": options,
+    }
+
+
+def build_help_payload(subparsers_map, help_summaries, command=None):
+    if command is not None:
+        return {
+            "program": "bohe-ab",
+            "version": __version__,
+            "command": command,
+            "spec": introspect_parser(subparsers_map[command], help_summaries[command]),
+        }
+    return {
+        "program": "bohe-ab",
+        "version": __version__,
+        **AGENT_GUIDE,
+        "commands": {
+            name: introspect_parser(subparser, help_summaries[name])
+            for name, subparser in subparsers_map.items()
+        },
+        "legacy_usage": "bohe-ab <backup.ab> [--check | --summary | --jsonl | --extract FILE | --out DIR] [date filters]",
+    }
+
+
+def format_all_help(parser, subparsers_map):
+    lines = [
+        f"bohe-ab {__version__} (aliases: bohe, bohe-ab)",
+        "",
+        parser.format_help().rstrip(),
+        "",
+        "=== 口径说明 (Conventions) ===",
+        f"- 金额单位：{AGENT_GUIDE['conventions']['amount_unit']}",
+        f"- 交易类型：1=支出(expense)，2=收入(income)，3=转账(transfer)；{AGENT_GUIDE['conventions']['expense_sign']}",
+        f"- 统计口径：{AGENT_GUIDE['conventions']['included_filter']}",
+        f"- 日期字段：day=记账日(YYYY-MM-DD)，stat_month=统计月(YYYY-MM)；--date-field 默认 day",
+        f"- 隐私保护：{AGENT_GUIDE['conventions']['privacy']}",
+        "",
+        "=== 分析库表与视图 (bohe query 默认 --db analysis) ===",
+        f"- 分析表：{', '.join(AGENT_GUIDE['databases']['analysis']['tables'])}",
+        f"- 分析视图：{', '.join(AGENT_GUIDE['databases']['analysis']['views'].keys())}",
+        f"- 原始表 (--db raw)：{', '.join(AGENT_GUIDE['databases']['raw']['tables'])}",
+        "",
+        "=== 常用示例 ===",
+        *(f"  {item['command']}  # {item['goal']}" for item in AGENT_GUIDE["examples"]),
+    ]
+    for name, subparser in subparsers_map.items():
+        lines.extend(["", f"=== 子命令: {name} ===", subparser.format_help().rstrip()])
+    return "\n".join(lines) + "\n"
+
+
+def cmd_help(args, parser, subparsers_map, help_summaries):
+    if args.command and args.all:
+        raise ValueError("指定子命令时不需要 --all")
+    if args.command is not None:
+        require(args.command in subparsers_map,
+                f"未知子命令: {args.command}（可用: {', '.join(sorted(subparsers_map))}）")
+    if args.json:
+        emit_json(build_help_payload(subparsers_map, help_summaries, args.command))
+        return
+    if args.all:
+        sys.stdout.write(format_all_help(parser, subparsers_map))
+        return
+    if args.command:
+        sys.stdout.write(subparsers_map[args.command].format_help())
+        return
+    sys.stdout.write(parser.format_help())
+    sys.stdout.write("\n提示：运行 `bohe help <子命令>` 查看参数，`bohe help --all` 查看完整手册，`bohe help --json` 获取 Agent 机器可读规范。\n")
+
+
 def build_subcommand_parser():
     parser = argparse.ArgumentParser(
         prog="bohe-ab",
         description="只读解析薄荷记账 .ab，支持按日期/时段筛选与 SQLite/JSON/CSV 导出",
-        epilog="兼容旧版用法：bohe-ab <backup.ab> [--check | --summary | --jsonl | --extract FILE | --out DIR]",
+        epilog="更多帮助：bohe help --all 或 bohe help --json；兼容旧版用法：bohe-ab <backup.ab> [--check | --summary | --jsonl | --extract FILE | --out DIR]",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="subcommand", required=True)
+    subparsers_map = {}
+    help_summaries = {}
 
-    p_info = sub.add_parser("info", help="查看备份元数据、版本与日期范围（任意本位币）")
+    def add_sub(name, summary):
+        p = sub.add_parser(name, help=summary)
+        subparsers_map[name] = p
+        help_summaries[name] = summary
+        return p
+
+    p_info = add_sub("info", "查看备份元数据、版本与日期范围（任意本位币）")
     p_info.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_info.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     p_info.set_defaults(handler=cmd_info)
 
-    p_verify = sub.add_parser("verify", help="内存中完整解码、校验与对账")
+    p_verify = add_sub("verify", "内存中完整解码、校验与对账")
     p_verify.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_verify.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     p_verify.set_defaults(handler=cmd_verify)
 
-    p_extract = sub.add_parser("extract", help="校验后单独导出完整原始 SQLite（拒绝覆盖）")
+    p_extract = add_sub("extract", "校验后单独导出完整原始 SQLite（拒绝覆盖）")
     p_extract.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_extract.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     p_extract.add_argument("-o", "--output", type=Path, required=True, metavar="FILE", help="输出 SQLite 文件路径")
     p_extract.set_defaults(handler=cmd_extract)
 
-    p_latest = sub.add_parser("latest", help="定位并校验目录中指定账本的最新备份")
+    p_latest = add_sub("latest", "定位并校验目录中指定账本的最新备份")
     p_latest.add_argument("source", type=Path, help="备份目录（或单个 .ab 文件）")
     p_latest.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     p_latest.add_argument("--format", choices=("json", "text"), default="json", help="输出格式（默认 json）")
     p_latest.set_defaults(handler=cmd_latest)
 
-    p_tx = sub.add_parser("transactions", help="读取交易明细，支持按日期、时段、分类和账户筛选")
+    p_tx = add_sub("transactions", "读取交易明细，支持按日期、时段、分类和账户筛选")
     p_tx.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_tx.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     add_date_args(p_tx)
@@ -1018,21 +1183,21 @@ def build_subcommand_parser():
     p_tx.add_argument("--format", choices=("jsonl", "json", "csv"), default="jsonl", help="输出格式（默认 jsonl）")
     p_tx.set_defaults(handler=cmd_transactions)
 
-    p_acc = sub.add_parser("accounts", help="读取账户列表与余额")
+    p_acc = add_sub("accounts", "读取账户列表与余额")
     p_acc.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_acc.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     p_acc.add_argument("--active-only", action="store_true", help="过滤隐藏账户（hidden=0）")
     p_acc.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
     p_acc.set_defaults(handler=cmd_accounts)
 
-    p_cat = sub.add_parser("categories", help="读取分类树与统计")
+    p_cat = add_sub("categories", "读取分类树与统计")
     p_cat.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_cat.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     p_cat.add_argument("--type", dest="tx_type", help="分类类型：expense/income/transfer 或 1/2/3")
     p_cat.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
     p_cat.set_defaults(handler=cmd_categories)
 
-    p_sum = sub.add_parser("summary", help="按月/日/年/分类/账户汇总收支，支持日期与时段筛选")
+    p_sum = add_sub("summary", "按月/日/年/分类/账户汇总收支，支持日期与时段筛选")
     p_sum.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_sum.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     add_date_args(p_sum)
@@ -1041,7 +1206,7 @@ def build_subcommand_parser():
     p_sum.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
     p_sum.set_defaults(handler=cmd_summary)
 
-    p_query = sub.add_parser("query", help="在内存中执行只读 SQL 查询")
+    p_query = add_sub("query", "在内存中执行只读 SQL 查询")
     p_query.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_query.add_argument("sql", help="只读 SELECT SQL 语句")
     p_query.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
@@ -1051,7 +1216,7 @@ def build_subcommand_parser():
     p_query.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
     p_query.set_defaults(handler=cmd_query)
 
-    p_exp = sub.add_parser("export", help="幂等导出 SQLite 分析库与 CSV（按 SHA-256 跳过未变更快照）")
+    p_exp = add_sub("export", "幂等导出 SQLite 分析库与 CSV（按 SHA-256 跳过未变更快照）")
     p_exp.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_exp.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     p_exp.add_argument("--out", type=Path, default=default_out_dir(), help="输出根目录，下设账本 ID 子目录")
@@ -1059,6 +1224,13 @@ def build_subcommand_parser():
     p_exp.add_argument("--raw", action="store_true", help="额外保存含敏感字段的完整原始 SQLite")
     p_exp.add_argument("--force", action="store_true", help="忽略 SHA-256 一致性检查，强制重写输出文件")
     p_exp.set_defaults(handler=cmd_export)
+
+    p_help = add_sub("help", "显示命令帮助，支持 --all 完整手册与 --json 机器可读规范（适合 Agent）")
+    p_help.add_argument("command", nargs="?", help="要查看的子命令名（可选）")
+    help_mode = p_help.add_mutually_exclusive_group()
+    help_mode.add_argument("--all", action="store_true", help="输出完整文本帮助、口径说明与 SQLite 表结构")
+    help_mode.add_argument("--json", action="store_true", help="输出 JSON 格式的完整规范（适合 Agent 一次性读取）")
+    p_help.set_defaults(handler=lambda a: cmd_help(a, parser, subparsers_map, help_summaries))
 
     return parser
 

@@ -375,3 +375,33 @@ class SubcommandAndDateTests(unittest.TestCase):
         colliding_book = self.tmp / "colliding.ab"
         rich_fixture(colliding_book, book_id="0123456789" + "f" * 22)
         self.cli("export", colliding_book, "--out", out_root, success=False)
+
+    def test_help_subcommand(self):
+        top = self.cli("help")
+        self.assertIn("transactions", top)
+        self.assertIn("bohe help --json", top)
+
+        tx_help = self.cli("help", "transactions")
+        self.assertIn("--day", tx_help)
+        self.assertIn("--last", tx_help)
+
+        all_help = self.cli("help", "--all")
+        self.assertIn("口径说明", all_help)
+        self.assertIn("monthly", all_help)
+        self.assertIn("子命令: summary", all_help)
+
+        spec = json.loads(self.cli("help", "--json"))
+        self.assertEqual(spec["version"], bohe_ab.__version__)
+        self.assertEqual(set(spec["commands"]), bohe_ab.SUBCOMMANDS)
+        self.assertIn("monthly", spec["databases"]["analysis"]["views"])
+        self.assertIn("amount_unit", spec["conventions"])
+        self.assertIn("periods", spec["date_filters"])
+        self.assertTrue(spec["examples"])
+
+        sum_spec = json.loads(self.cli("help", "summary", "--json"))
+        self.assertEqual(sum_spec["command"], "summary")
+        flags = [f for opt in sum_spec["spec"]["options"] for f in opt["flags"]]
+        self.assertIn("--group-by", flags)
+
+        self.cli("help", "unknown", success=False)
+        self.cli("help", "summary", "--all", success=False)
