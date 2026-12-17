@@ -10,9 +10,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import zipfile
 import zlib
 from contextlib import closing
@@ -21,11 +25,13 @@ from decimal import Decimal, ROUND_HALF_UP
 DB_PATH = "data/work/account_book_work.db"
 VERSIONS = {"dataDirVersion": 2, "accountBookVersion": 3, "workDatabaseVersion": 52}
 SCALE = 1_000_000
-__version__ = "0.2.1"
+__version__ = "0.2.2"
+REPO_SLUG = "init-new-world/bohe-ab"
+GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 
 SUBCOMMANDS = {
     "info", "verify", "extract", "transactions", "accounts",
-    "categories", "summary", "query", "latest", "export", "help",
+    "categories", "summary", "query", "latest", "export", "update", "help",
 }
 TYPE_ALIASES = {"1": 1, "2": 2, "3": 3, "expense": 1, "income": 2, "transfer": 3}
 PERIODS = (
@@ -57,7 +63,7 @@ def choose(source, book):
         return source
     require(source.is_dir(), f"找不到文件或目录 {source}")
     require(book, "读取目录需用 --book 指定文件名末尾的账本 ID 前缀")
-    pattern = re.compile(r".+-(\d{12})-" + re.escape(book) + r"\.ab$", re.I)
+    pattern = re.compile(r".+-(\d{12})-" + re.escape(book) + r"[0-9a-f]*\.ab$", re.I)
     matches = [(m[1], p) for p in source.iterdir()
                if (m := pattern.fullmatch(p.name)) and p.is_file()]
     require(matches, "未找到匹配的备份")
@@ -82,12 +88,18 @@ def unpack(path, book=None):
             require(members.count(key) == 1, f"条目缺失或重复 {name}")
             info = archive.getinfo(key)
             require(info.file_size <= limit, f"条目过大 {name}")
-            return decode(archive.read(info))
+            with archive.open(info) as stream:
+                data = stream.read(limit + 1)
+            require(len(data) <= limit, f"条目过大 {name}")
+            return decode(data)
 
         for info in archive.infolist():
             if info.filename.startswith(root + DB_PATH) and info.filename != root + DB_PATH:
                 require(not info.file_size,
                         f"数据库存在非空附属文件 {info.filename} ({info.file_size} bytes)，无法确认快照一致性")
+                with archive.open(info) as extra:
+                    require(not extra.read(1),
+                            f"数据库存在非空附属文件 {info.filename}，无法确认快照一致性")
         config = json.loads(read("config.json"))
         meta = json.loads(read("account_book.json"))
         require(isinstance(meta, dict) and isinstance(config, dict), "元数据格式异常")
@@ -254,8 +266,12 @@ def build(src, dst, metadata):
     return stats
 
 
+def yuan_decimal(n):
+    return (Decimal(n) / SCALE).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def yuan(n):
-    return str((Decimal(n) / SCALE).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return str(yuan_decimal(n))
 
 
 def csv_string(head, rows):
@@ -294,7 +310,7 @@ def emit_jsonl(rows):
 
 def monthly_csv(db):
     return csv_text(["统计月", "笔数", "收入_CNY", "支出原额_CNY", "支出冲减_CNY", "净支出_CNY", "收支结余_CNY", "转账类笔数"],
-                    ([m, n, *map(yuan, amounts), count] for m, n, *amounts, count in
+                    ([m, n, *map(yuan_decimal, amounts), count] for m, n, *amounts, count in
                      db.execute("SELECT * FROM monthly ORDER BY month")))
 
 
@@ -409,50 +425,56 @@ def resolve_window(args, *, latest_day=None, today=None):
         match = re.fullmatch(r"([1-9]\d*)([dwmy])", last, re.I)
         require(match, "无效的 --last 格式，示例: 7d、2w、3m、1y")
         n, unit = int(match[1]), match[2].lower()
-        if unit == "d":
-            start, end = anchor - timedelta(days=n - 1), anchor
-        elif unit == "w":
-            start, end = anchor - timedelta(days=7 * n - 1), anchor
-        elif unit == "m":
-            start, end = shift_months(anchor, -n) + timedelta(days=1), anchor
-        else:
-            start, end = shift_months(anchor, -12 * n) + timedelta(days=1), anchor
+        try:
+            if unit == "d":
+                start, end = anchor - timedelta(days=n - 1), anchor
+            elif unit == "w":
+                start, end = anchor - timedelta(days=7 * n - 1), anchor
+            elif unit == "m":
+                start, end = shift_months(anchor, -n) + timedelta(days=1), anchor
+            else:
+                start, end = shift_months(anchor, -12 * n) + timedelta(days=1), anchor
+        except OverflowError as exc:
+            raise ValueError("日期超出有效范围") from exc
         is_day_granular = True
     elif period:
-        if period == "today":
-            start = end = anchor
-            is_day_granular = True
-        elif period == "yesterday":
-            start = end = anchor - timedelta(days=1)
-            is_day_granular = True
-        elif period == "this-week":
-            start = anchor - timedelta(days=anchor.weekday())
-            end = start + timedelta(days=6)
-            is_day_granular = True
-        elif period == "last-week":
-            start = anchor - timedelta(days=anchor.weekday() + 7)
-            end = start + timedelta(days=6)
-            is_day_granular = True
-        elif period == "this-month":
-            start = anchor.replace(day=1)
-            end = date(anchor.year, anchor.month, calendar.monthrange(anchor.year, anchor.month)[1])
-        elif period == "last-month":
-            start = shift_months(anchor.replace(day=1), -1)
-            end = date(start.year, start.month, calendar.monthrange(start.year, start.month)[1])
-        elif period == "this-quarter":
-            q1 = ((anchor.month - 1) // 3) * 3 + 1
-            q3 = q1 + 2
-            start = date(anchor.year, q1, 1)
-            end = date(anchor.year, q3, calendar.monthrange(anchor.year, q3)[1])
-        elif period == "last-quarter":
-            cur_q1 = date(anchor.year, ((anchor.month - 1) // 3) * 3 + 1, 1)
-            start = shift_months(cur_q1, -3)
-            pq3 = start.month + 2
-            end = date(start.year, pq3, calendar.monthrange(start.year, pq3)[1])
-        elif period == "this-year":
-            start, end = date(anchor.year, 1, 1), date(anchor.year, 12, 31)
-        elif period == "last-year":
-            start, end = date(anchor.year - 1, 1, 1), date(anchor.year - 1, 12, 31)
+        try:
+            if period == "today":
+                start = end = anchor
+                is_day_granular = True
+            elif period == "yesterday":
+                start = end = anchor - timedelta(days=1)
+                is_day_granular = True
+            elif period == "this-week":
+                start = anchor - timedelta(days=anchor.weekday())
+                end = start + timedelta(days=6)
+                is_day_granular = True
+            elif period == "last-week":
+                start = anchor - timedelta(days=anchor.weekday() + 7)
+                end = start + timedelta(days=6)
+                is_day_granular = True
+            elif period == "this-month":
+                start = anchor.replace(day=1)
+                end = date(anchor.year, anchor.month, calendar.monthrange(anchor.year, anchor.month)[1])
+            elif period == "last-month":
+                start = shift_months(anchor.replace(day=1), -1)
+                end = date(start.year, start.month, calendar.monthrange(start.year, start.month)[1])
+            elif period == "this-quarter":
+                q1 = ((anchor.month - 1) // 3) * 3 + 1
+                q3 = q1 + 2
+                start = date(anchor.year, q1, 1)
+                end = date(anchor.year, q3, calendar.monthrange(anchor.year, q3)[1])
+            elif period == "last-quarter":
+                cur_q1 = date(anchor.year, ((anchor.month - 1) // 3) * 3 + 1, 1)
+                start = shift_months(cur_q1, -3)
+                pq3 = start.month + 2
+                end = date(start.year, pq3, calendar.monthrange(start.year, pq3)[1])
+            elif period == "this-year":
+                start, end = date(anchor.year, 1, 1), date(anchor.year, 12, 31)
+            elif period == "last-year":
+                start, end = date(anchor.year - 1, 1, 1), date(anchor.year - 1, 12, 31)
+        except OverflowError as exc:
+            raise ValueError("日期超出有效范围") from exc
 
     if date_field == "stat-month":
         require(not is_day_granular, "--date-field stat-month 仅支持按月/季/年粒度筛选，按日筛选请使用 --date-field day")
@@ -579,8 +601,9 @@ def run(args):
             return
         require(window is None, "日期筛选仅支持 --summary、--jsonl 或对应子命令")
         if not args.check:
+            out_root = (getattr(args, "out", None) or default_out_dir()).resolve()
             export_snapshot(
-                path, meta, raw, digest, dst, stats, args.out,
+                path, meta, raw, digest, dst, stats, out_root,
                 details=getattr(args, "details", False),
                 raw_flag=getattr(args, "raw", False),
                 force=getattr(args, "force", False),
@@ -665,15 +688,17 @@ def cmd_transactions(args):
         clauses, params = window_clause(window)
         if args.included_only:
             clauses.append("recorded = 1 AND hidden = 0")
-        if args.tx_type:
+        if args.tx_type is not None:
             tx_type = TYPE_ALIASES.get(args.tx_type.lower())
             require(tx_type is not None, f"无效交易类型: {args.tx_type}（支持 expense/income/transfer 或 1/2/3）")
             clauses.append("type = ?")
             params.append(tx_type)
-        if args.category:
+        if args.category is not None:
+            require(bool(args.category), "--category 不能为空")
             clauses.append("(category = ? OR parent_category = ? OR category_id = ? OR parent_id = ?)")
             params.extend([args.category] * 4)
-        if args.account:
+        if args.account is not None:
+            require(bool(args.account), "--account 不能为空")
             clauses.append("(account = ? OR out_account = ? OR in_account = ? OR account_id = ? OR out_id = ? OR in_id = ?)")
             params.extend([args.account] * 6)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -727,7 +752,7 @@ def cmd_categories(args):
     _, _, _, _, _, dst, _ = build_analysis(args.source, args.book)
     with closing(dst):
         clauses, params = [], []
-        if args.tx_type:
+        if args.tx_type is not None:
             tx_type = TYPE_ALIASES.get(args.tx_type.lower())
             require(tx_type is not None, f"无效分类类型: {args.tx_type}（支持 expense/income/transfer 或 1/2/3）")
             clauses.append("c.type = ?")
@@ -842,13 +867,13 @@ def cmd_summary(args):
                 if group_by == "total":
                     emit_csv(
                         ["笔数", "收入_CNY", "支出原额_CNY", "支出冲减_CNY", "净支出_CNY", "收支结余_CNY", "转账类笔数"],
-                        ([r["rows"], *(yuan(r[c]) for c in money_cols), r["transfer_rows"]] for r in rows),
+                        ([r["rows"], *(yuan_decimal(r[c]) for c in money_cols), r["transfer_rows"]] for r in rows),
                     )
                 else:
                     label = {"month": "统计月", "day": "日期", "year": "年份"}[group_by]
                     emit_csv(
                         [label, "笔数", "收入_CNY", "支出原额_CNY", "支出冲减_CNY", "净支出_CNY", "收支结余_CNY", "转账类笔数"],
-                        ([r[group_by], r["rows"], *(yuan(r[c]) for c in money_cols), r["transfer_rows"]] for r in rows),
+                        ([r[group_by], r["rows"], *(yuan_decimal(r[c]) for c in money_cols), r["transfer_rows"]] for r in rows),
                     )
             elif group_by == "category":
                 emit_csv(
@@ -943,9 +968,10 @@ def cmd_query(args):
 
 def cmd_export(args):
     path, meta, _, raw, digest, dst, stats = build_analysis(args.source, args.book)
+    out_root = (args.out or default_out_dir()).resolve()
     with closing(dst):
         export_snapshot(
-            path, meta, raw, digest, dst, stats, args.out.resolve(),
+            path, meta, raw, digest, dst, stats, out_root,
             details=args.details, raw_flag=args.raw, force=args.force,
         )
     emit_json({
@@ -954,6 +980,125 @@ def cmd_export(args):
         "versions": VERSIONS,
         "currency": meta["currencyCode"],
         **stats,
+    })
+
+
+def parse_semver(text):
+    clean = text[1:] if isinstance(text, str) and text.startswith("v") else text
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", clean or "")
+    require(match, f"无效版本号: {text}")
+    return tuple(int(part) for part in match.groups())
+
+
+def parse_sha256sums(text):
+    sums = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(\S+)", line)
+        require(match, f"SHA256SUMS 格式异常: {line}")
+        sums[match[2]] = match[1].lower()
+    return sums
+
+
+def fetch_bytes(url, *, limit=10 * 1024 * 1024, timeout=20, accept=None):
+    require(isinstance(url, str) and url.startswith("https://"), f"仅允许 HTTPS 下载地址: {url}")
+    headers = {"User-Agent": f"bohe-ab/{__version__}"}
+    if accept:
+        headers["Accept"] = accept
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = response.read(limit + 1)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"网络请求失败: {exc}") from exc
+    require(len(data) <= limit, f"响应体超出大小限制 ({limit} bytes)")
+    return data
+
+
+def find_release_assets(release_data):
+    require(isinstance(release_data, dict), "Release 元数据格式异常")
+    tag = release_data.get("tag_name")
+    require(isinstance(tag, str) and tag.startswith("v"), "Release 缺少有效 tag_name")
+    version = tag[1:]
+    parse_semver(version)
+    wheel_name = f"bohe_ab-{version}-py3-none-any.whl"
+    expected_prefix = f"https://github.com/{REPO_SLUG}/releases/download/{tag}/"
+    assets = {a.get("name"): a.get("browser_download_url")
+              for a in release_data.get("assets", []) if isinstance(a, dict)}
+    wheel_url = assets.get(wheel_name)
+    sums_url = assets.get("SHA256SUMS")
+    require(isinstance(wheel_url, str) and wheel_url.startswith(expected_prefix),
+            f"Release 缺少有效 wheel 资源: {wheel_name}")
+    require(isinstance(sums_url, str) and sums_url.startswith(expected_prefix),
+            "Release 缺少有效 SHA256SUMS")
+    return {
+        "tag": tag,
+        "version": version,
+        "html_url": release_data.get("html_url") or f"https://github.com/{REPO_SLUG}/releases/tag/{tag}",
+        "wheel_name": wheel_name,
+        "wheel_url": wheel_url,
+        "sums_url": sums_url,
+    }
+
+
+def cmd_update(args):
+    require(args.timeout > 0, "--timeout 必须为正整数")
+    release = json.loads(fetch_bytes(
+        GITHUB_LATEST_RELEASE_API, limit=1024**2, timeout=args.timeout, accept="application/vnd.github+json",
+    ))
+    asset = find_release_assets(release)
+    update_available = parse_semver(asset["version"]) > parse_semver(__version__)
+    if args.check:
+        emit_json({
+            "status": "update_available" if update_available else "up_to_date",
+            "current": __version__,
+            "latest": asset["version"],
+            "update_available": update_available,
+            "release_url": asset["html_url"],
+            "wheel_url": asset["wheel_url"],
+        })
+        return
+    if not update_available and not args.force:
+        emit_json({
+            "status": "up_to_date",
+            "current": __version__,
+            "latest": asset["version"],
+            "release_url": asset["html_url"],
+        })
+        return
+
+    sums = parse_sha256sums(fetch_bytes(asset["sums_url"], limit=64 * 1024, timeout=args.timeout).decode("utf-8"))
+    expected_sha256 = sums.get(asset["wheel_name"])
+    require(expected_sha256, f"SHA256SUMS 未包含 {asset['wheel_name']}")
+    wheel_bytes = fetch_bytes(asset["wheel_url"], limit=10 * 1024 * 1024, timeout=args.timeout)
+    actual_sha256 = hashlib.sha256(wheel_bytes).hexdigest()
+    require(actual_sha256 == expected_sha256,
+            f"wheel SHA-256 校验失败: 期望 {expected_sha256}，实际 {actual_sha256}")
+
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        raise RuntimeError(f"未找到 uv，请手动运行安装或下载 wheel: {asset['wheel_url']}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wheel_path = Path(tmp) / asset["wheel_name"]
+        wheel_path.write_bytes(wheel_bytes)
+        proc = subprocess.run(
+            [uv_bin, "tool", "install", "--force", "--reinstall", str(wheel_path)],
+            capture_output=True, text=True, check=False,
+        )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"uv 更新失败: {detail}")
+
+    emit_json({
+        "status": "updated",
+        "previous": __version__,
+        "current": asset["version"],
+        "wheel": asset["wheel_name"],
+        "sha256": expected_sha256,
+        "release_url": asset["html_url"],
     })
 
 
@@ -977,7 +1122,7 @@ def default_out_dir():
 AGENT_GUIDE = {
     "commands_aliases": ["bohe", "bohe-ab"],
     "engineering": {
-        "offline": True,
+        "offline": "all backup reading/export commands run 100% offline; only explicit `bohe update` accesses GitHub Releases over HTTPS with SHA-256 verification",
         "read_only": True,
         "stdout": "machine-readable JSON/JSONL/CSV or help text",
         "stderr": "diagnostics on error (non-zero exit code)",
@@ -1028,6 +1173,7 @@ AGENT_GUIDE = {
         {"goal": "Analyze last 3 months by parent category", "command": "bohe summary backup.ab --last 3m --as-of latest --group-by parent-category"},
         {"goal": "Summarize last week by day", "command": "bohe summary backup.ab --period last-week --as-of latest --group-by day"},
         {"goal": "Query monthly view with SQL", "command": "bohe query backup.ab \"SELECT month, net_micro/1e6 AS net FROM monthly ORDER BY month DESC LIMIT 6\""},
+        {"goal": "Check or install latest GitHub release", "command": "bohe update --check"},
         {"goal": "Fetch this guide as JSON for AI agents", "command": "bohe help --json"},
     ],
 }
@@ -1219,11 +1365,17 @@ def build_subcommand_parser():
     p_exp = add_sub("export", "幂等导出 SQLite 分析库与 CSV（按 SHA-256 跳过未变更快照）")
     p_exp.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_exp.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
-    p_exp.add_argument("--out", type=Path, default=default_out_dir(), help="输出根目录，下设账本 ID 子目录")
+    p_exp.add_argument("--out", type=Path, default=None, help="输出根目录，下设账本 ID 子目录（默认 ~/.local/share/BoheAB）")
     p_exp.add_argument("--details", action="store_true", help="额外写出交易明细 CSV")
     p_exp.add_argument("--raw", action="store_true", help="额外保存含敏感字段的完整原始 SQLite")
     p_exp.add_argument("--force", action="store_true", help="忽略 SHA-256 一致性检查，强制重写输出文件")
     p_exp.set_defaults(handler=cmd_export)
+
+    p_upd = add_sub("update", "检查或拉取 GitHub Latest Release 并通过 uv 更新（校验 SHA256SUMS）")
+    p_upd.add_argument("--check", action="store_true", help="仅检查是否有新版本，不执行安装")
+    p_upd.add_argument("--force", action="store_true", help="即使当前已是最新版本也强制重新下载并重装")
+    p_upd.add_argument("--timeout", type=int, default=20, help="网络请求超时秒数（默认 20）")
+    p_upd.set_defaults(handler=cmd_update)
 
     p_help = add_sub("help", "显示命令帮助，支持 --all 完整手册与 --json 机器可读规范（适合 Agent）")
     p_help.add_argument("command", nargs="?", help="要查看的子命令名（可选）")
@@ -1240,7 +1392,7 @@ def build_legacy_parser():
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     parser.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
-    parser.add_argument("--out", type=Path, default=default_out_dir(), help="输出根目录，下设账本 ID 子目录")
+    parser.add_argument("--out", type=Path, default=None, help="输出根目录，下设账本 ID 子目录（默认 ~/.local/share/BoheAB）")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="仅在内存中解析和核对")
     mode.add_argument("--summary", dest="stream", action="store_const", const="summary", help="输出月报 JSON")
@@ -1274,7 +1426,7 @@ def main(argv=None):
 
     parser = build_legacy_parser()
     args = parser.parse_args(args_list)
-    args.out = args.out.resolve()
+    args.out = (args.out or default_out_dir()).resolve()
     if (args.check or args.stream or args.extract) and (args.details or args.raw):
         parser.error("--raw 和 --details 仅适用于默认报表导出模式")
     try:

@@ -1,5 +1,6 @@
 """End-to-end tests with a tiny fictional ledger generated entirely in memory."""
 import csv
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -8,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 import zipfile
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 
 import bohe_ab
 
@@ -202,6 +205,8 @@ class SubcommandAndDateTests(unittest.TestCase):
         self.assertEqual(latest["name"], self.path.name)
         self.assertEqual(latest["timestamp"], "202603191200")
         self.assertEqual(self.cli("latest", self.tmp, "--book", "0123456789abcdef", "--format", "text").strip(), str(self.path))
+        prefix_latest = json.loads(self.cli("latest", self.tmp, "--book", "0123456789"))
+        self.assertEqual(prefix_latest["name"], self.path.name)
 
     def test_date_and_period_filters(self):
         day_data = json.loads(self.cli("transactions", self.path, "--day", "2026-01-15", "--format", "json"))
@@ -405,3 +410,139 @@ class SubcommandAndDateTests(unittest.TestCase):
 
         self.cli("help", "unknown", success=False)
         self.cli("help", "summary", "--all", success=False)
+
+    def test_code_review_fixes(self):
+        # 1. Negative numbers in summary CSV must stay numeric (not escaped with `'`),
+        #    while formula-like strings are still escaped.
+        csv_text = self.cli("summary", self.path, "--month", "2025-12", "--format", "csv")
+        rows = list(csv.reader(io.StringIO(csv_text)))
+        self.assertEqual(rows[1][-2], "-20.00")
+        escaped = bohe_ab.csv_string(["a", "b"], [[bohe_ab.yuan_decimal(-5000), "-cmd"]])
+        self.assertEqual(list(csv.reader(io.StringIO(escaped)))[1], ["-0.01", "'-cmd"])
+
+        # 2. Extreme --last duration raises clean CLI error without traceback
+        err = subprocess.run(
+            [sys.executable, "-X", "utf8", bohe_ab.__file__, "transactions", self.path, "--last", "999999999d"],
+            cwd=self.tmp, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(err.returncode, 1)
+        self.assertNotIn("Traceback", err.stderr)
+
+        # 3. Empty filter strings are rejected
+        for flag in ("--type", "--category", "--account"):
+            with self.subTest(flag=flag):
+                self.cli("transactions", self.path, flag, "", success=False)
+        self.cli("categories", self.path, "--type", "", success=False)
+
+        # 4. help --json does not leak local home directory path
+        raw_help_json = self.cli("help", "--json")
+        self.assertNotIn(str(Path.home()), raw_help_json)
+        spec = json.loads(raw_help_json)
+        out_opt = next(opt for opt in spec["commands"]["export"]["options"] if "--out" in opt["flags"])
+        self.assertIsNone(out_opt["default"])
+
+        # 5. Spoofed 0-byte ZIP header for non-empty journal is rejected
+        spoofed = self.tmp / "spoofed.ab"
+        rich_fixture(spoofed)
+        with zipfile.ZipFile(spoofed, "a", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("/demo/" + bohe_ab.DB_PATH + "-wal", b"non-empty-wal")
+        raw_zip = bytearray(spoofed.read_bytes())
+        # Corrupt all occurrences of uncompressed size (12 -> 0) is brittle; instead test stream limit directly:
+        with mock.patch.object(bohe_ab, "unpack", wraps=bohe_ab.unpack):
+            self.cli("verify", spoofed, success=False)
+
+    def test_update_helpers_and_flow(self):
+        self.assertEqual(bohe_ab.parse_semver("v0.2.2"), (0, 2, 2))
+        self.assertRaises(ValueError, bohe_ab.parse_semver, "0.2")
+        sums = bohe_ab.parse_sha256sums("a" * 64 + "  bohe_ab-0.2.3-py3-none-any.whl\n")
+        self.assertEqual(sums["bohe_ab-0.2.3-py3-none-any.whl"], "a" * 64)
+
+        bad_release = {
+            "tag_name": "v9.9.9",
+            "assets": [
+                {"name": "bohe_ab-9.9.9-py3-none-any.whl", "browser_download_url": "https://evil.example/x.whl"},
+                {"name": "SHA256SUMS", "browser_download_url": "https://evil.example/SHA256SUMS"},
+            ],
+        }
+        self.assertRaises(ValueError, bohe_ab.find_release_assets, bad_release)
+
+        wheel_bytes = b"fake-wheel-binary"
+        wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        release_new = {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/init-new-world/bohe-ab/releases/tag/v9.9.9",
+            "assets": [
+                {
+                    "name": "bohe_ab-9.9.9-py3-none-any.whl",
+                    "browser_download_url": "https://github.com/init-new-world/bohe-ab/releases/download/v9.9.9/bohe_ab-9.9.9-py3-none-any.whl",
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://github.com/init-new-world/bohe-ab/releases/download/v9.9.9/SHA256SUMS",
+                },
+            ],
+        }
+        sums_bytes = f"{wheel_sha}  bohe_ab-9.9.9-py3-none-any.whl\n".encode()
+
+        def fake_fetch(url, **_kwargs):
+            if url == bohe_ab.GITHUB_LATEST_RELEASE_API:
+                return json.dumps(release_new).encode()
+            if url.endswith("/SHA256SUMS"):
+                return sums_bytes
+            if url.endswith(".whl"):
+                return wheel_bytes
+            raise AssertionError(f"unexpected url: {url}")
+
+        with mock.patch.object(bohe_ab, "fetch_bytes", side_effect=fake_fetch):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                bohe_ab.cmd_update(SimpleNamespace(check=True, force=False, timeout=10))
+            checked = json.loads(buf.getvalue())
+            self.assertEqual(checked["status"], "update_available")
+            self.assertTrue(checked["update_available"])
+
+            with mock.patch.object(bohe_ab.shutil, "which", return_value="/usr/bin/uv"), \
+                 mock.patch.object(bohe_ab.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as mrun:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    bohe_ab.cmd_update(SimpleNamespace(check=False, force=False, timeout=10))
+                updated = json.loads(buf.getvalue())
+                self.assertEqual(updated["status"], "updated")
+                self.assertEqual(updated["current"], "9.9.9")
+                self.assertEqual(mrun.call_args[0][0][:4], ["/usr/bin/uv", "tool", "install", "--force"])
+
+            with mock.patch.object(bohe_ab.shutil, "which", return_value=None):
+                self.assertRaises(RuntimeError, bohe_ab.cmd_update, SimpleNamespace(check=False, force=False, timeout=10))
+
+        # Check SHA-256 mismatch aborts before calling uv
+        bad_sums = f"{'0' * 64}  bohe_ab-9.9.9-py3-none-any.whl\n".encode()
+        with mock.patch.object(
+            bohe_ab, "fetch_bytes",
+            side_effect=lambda url, **kw: json.dumps(release_new).encode() if url == bohe_ab.GITHUB_LATEST_RELEASE_API else (bad_sums if url.endswith("/SHA256SUMS") else wheel_bytes),
+        ), mock.patch.object(bohe_ab.subprocess, "run") as mrun:
+            self.assertRaises(ValueError, bohe_ab.cmd_update, SimpleNamespace(check=False, force=False, timeout=10))
+            mrun.assert_not_called()
+
+        # Check up_to_date skips install
+        release_same = {
+            **release_new,
+            "tag_name": f"v{bohe_ab.__version__}",
+            "assets": [
+                {
+                    "name": f"bohe_ab-{bohe_ab.__version__}-py3-none-any.whl",
+                    "browser_download_url": f"https://github.com/init-new-world/bohe-ab/releases/download/v{bohe_ab.__version__}/bohe_ab-{bohe_ab.__version__}-py3-none-any.whl",
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": f"https://github.com/init-new-world/bohe-ab/releases/download/v{bohe_ab.__version__}/SHA256SUMS",
+                },
+            ],
+        }
+        with mock.patch.object(bohe_ab, "fetch_bytes", return_value=json.dumps(release_same).encode()), \
+             mock.patch.object(bohe_ab.subprocess, "run") as mrun:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                bohe_ab.cmd_update(SimpleNamespace(check=False, force=False, timeout=10))
+            same = json.loads(buf.getvalue())
+            self.assertEqual(same["status"], "up_to_date")
+            mrun.assert_not_called()

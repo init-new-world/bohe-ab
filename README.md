@@ -6,10 +6,10 @@ Offline Python CLI for Bohe bookkeeping backups. No runtime dependencies or netw
 
 ## 快速开始
 
-从 [GitHub Release](https://github.com/init-new-world/bohe-ab/releases/tag/v0.2.1) 安装预构建的 wheel，或直接从 GitHub 仓库通过 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装（同时提供 `bohe-ab` 与 `bohe` 命令）。无需手动配置虚拟环境。
+从 [GitHub Release](https://github.com/init-new-world/bohe-ab/releases/tag/v0.2.2) 安装预构建的 wheel，或直接从 GitHub 仓库通过 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装（同时提供 `bohe-ab` 与 `bohe` 命令）。无需手动配置虚拟环境。
 
 ```sh
-uv tool install https://github.com/init-new-world/bohe-ab/releases/download/v0.2.1/bohe_ab-0.2.1-py3-none-any.whl
+uv tool install https://github.com/init-new-world/bohe-ab/releases/download/v0.2.2/bohe_ab-0.2.2-py3-none-any.whl
 # 或直接从 Git 仓库安装最新提交（需要 Git）
 uv tool install git+https://github.com/init-new-world/bohe-ab.git
 
@@ -21,12 +21,12 @@ bohe summary "backup.ab" --last 3m
 也可以用 `uvx` 临时运行，适合脚本和 Agent。
 
 ```sh
-uvx --from https://github.com/init-new-world/bohe-ab/releases/download/v0.2.1/bohe_ab-0.2.1-py3-none-any.whl bohe "backup.ab" --summary
+uvx --from https://github.com/init-new-world/bohe-ab/releases/download/v0.2.2/bohe_ab-0.2.2-py3-none-any.whl bohe "backup.ab" --summary
 # 或直接从 Git 仓库临时运行
 uvx --from git+https://github.com/init-new-world/bohe-ab.git bohe summary "backup.ab" --last 3m
 ```
 
-如果终端提示找不到命令，运行 `uv tool update-shell` 并重新打开终端。升级时可用 `uv tool install --reinstall` 加上新版 wheel 或 Git 链接。每个版本的下载页都附有 SHA256SUMS。
+如果终端提示找不到命令，运行 `uv tool update-shell` 并重新打开终端。已安装后可直接运行 `bohe update --check` 检查新版或 `bohe update` 自动下载校验 `SHA256SUMS` 并通过 `uv` 升级（也可手动用 `uv tool install --reinstall` 加上新版 wheel 或 Git 链接）。每个版本的下载页都附有 SHA256SUMS。
 
 ### 直接运行或从源码安装
 
@@ -62,7 +62,10 @@ bohe-ab "backup.ab" --out ./output --details
 | `bohe query backup.ab "SELECT ..."` | 在内存中执行只读 SQL（默认查询脱敏分析库，`--db raw` 查询原库） |
 | `bohe latest ./backups --book 0123456789` | 按文件名时间定位并校验指定账本最新备份（支持 `json` / `text`） |
 | `bohe export backup.ab --out ./output` | 幂等导出 `analysis.sqlite` 与 CSV；SHA-256 未变化时跳过重写（可用 `--force` 强制） |
+| `bohe update [--check]` | 仅有的联网命令：检查 GitHub Latest Release，校验 `SHA256SUMS` 后通过 `uv` 更新 |
 | `bohe help [子命令]` | 查看命令帮助；加 `--all` 输出完整手册，加 `--json` 一次性输出供 AI Agent 读取的规范 JSON（含参数、口径、示例与 SQL 表结构） |
+
+注：除显式调用 `bohe update` 外，其余全部备份读取、校验、查询与导出命令均 100% 离线运行。
 
 同时保留旧版扁平参数兼容：`bohe-ab backup.ab --check`、`--summary`、`--jsonl`、`--extract work.db`、`--out ./output`（`--summary` 与 `--jsonl` 同样支持下文日期筛选参数）。
 
