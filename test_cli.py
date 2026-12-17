@@ -561,16 +561,19 @@ class SubcommandAndDateTests(unittest.TestCase):
             db.executescript("""
               PRAGMA user_version=52;
               CREATE TABLE Category(id,parentId,name,type,nTransactionCount,nTotalAmount);
-              INSERT INTO Category VALUES (1,-1,'Food',1,2,-30),(2,-1,'Salary',2,1,100);
+              INSERT INTO Category VALUES (1,-1,'Food',1,3,-35),(2,-1,'Salary',2,2,105);
               CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
                 nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime);
               -- Account 10 calibrated at t=1770000000 to balance=500; tx 1 (t=1760000000, -10) is pre-calibration,
-              -- tx 2 (t=1771000000, +100) and tx 3 (t=1772000000, -20) are post-calibration -> nRealBalance = 500 + 80 = 580.
-              -- Flow stats (count=3, flowin=100, flowout=-30) still span all transactions.
+              -- tx 4 (t=1770000000, +5) is at the exact balanceTime boundary (>=), and
+              -- tx 2 (t=1771000000, +100) and tx 3 (t=1772000000, -20) are post-calibration -> nRealBalance = 500 + 85 = 585.
+              -- Flow stats (count=4, flowin=105, flowout=-30) still span all transactions.
               -- Account 11 is an FX account whose nBaseRealBalance has >6 decimal digits.
+              -- Account 12 has balanceTime=NULL and a pre-1970 transaction (tx 5, t=-86400) which must still reconcile.
               INSERT INTO Account VALUES
-                (10,'Calibrated','CNY',0,0,500,580,580,3,100,-30,1770000000),
-                (11,'FXWallet','USD',0,0,10,10,72.34567835,0,0,0,0);
+                (10,'Calibrated','CNY',0,0,500,585,585,4,105,-30,1770000000),
+                (11,'FXWallet','USD',0,0,10,10,72.34567835,0,0,0,0),
+                (12,'Legacy','CNY',0,0,0,-5,-5,1,0,-5,NULL);
               CREATE TABLE TransactionLink(id,transactionId,linkId,type,nAmount);
               CREATE TABLE UserTransaction(
                 id,datePosted,nYear,nMonth,nDay,nStatYear,nStatMonth,type,subtype,categoryId,nCategoryName,
@@ -582,7 +585,9 @@ class SubcommandAndDateTests(unittest.TestCase):
               INSERT INTO UserTransaction VALUES
                 (1,1760000000,2025,9,9,2025,9,1,0,1,'Food',-1,'','','','CNY','CNY',-10,1,-10,10,'Calibrated',-10,-1,'',0,-1,'',0,0,1,0,''),
                 (2,1771000000,2026,1,13,2026,1,2,0,2,'Salary',-1,'','','','CNY','CNY',100,1,100,10,'Calibrated',100,-1,'',0,-1,'',0,0,1,0,''),
-                (3,1772000000,2026,1,25,2026,1,1,0,1,'Food',-1,'','','','CNY','CNY',-20,1,-20,10,'Calibrated',-20,-1,'',0,-1,'',0,0,1,0,'');
+                (3,1772000000,2026,1,25,2026,1,1,0,1,'Food',-1,'','','','CNY','CNY',-20,1,-20,10,'Calibrated',-20,-1,'',0,-1,'',0,0,1,0,''),
+                (4,1770000000,2026,1,1,2026,1,2,0,2,'Salary',-1,'','','','CNY','CNY',5,1,5,10,'Calibrated',5,-1,'',0,-1,'',0,0,1,0,''),
+                (5,-86400,1969,11,31,1969,11,1,0,1,'Food',-1,'','','','CNY','CNY',-5,1,-5,12,'Legacy',-5,-1,'',0,-1,'',0,0,1,0,'');
             """)
             raw = db.serialize()
         meta = {"id": upper_id, "currencyCode": "CNY"}
@@ -595,13 +600,18 @@ class SubcommandAndDateTests(unittest.TestCase):
         self.assertEqual(info["book_id"], upper_id)
 
         verified = json.loads(self.cli("verify", ab_path))
-        self.assertEqual(verified["transactions"], 3)
-        self.assertEqual(verified["accounts"], 2)
+        self.assertEqual(verified["transactions"], 5)
+        self.assertEqual(verified["accounts"], 3)
 
         # Case-insensitive --book prefix works for both directory and file mode
         latest = json.loads(self.cli("latest", self.tmp, "--book", upper_id[:10].lower()))
         self.assertEqual(latest["book_id"], upper_id)
+        info_with_book = json.loads(self.cli("info", ab_path, "--book", upper_id[:10].lower()))
+        self.assertEqual(info_with_book["book_id"], upper_id)
+        self.cli("info", ab_path, "--book", "0000000000", success=False)
 
         accts = json.loads(self.cli("accounts", ab_path, "--format", "json"))["accounts"]
         fx = next(a for a in accts if a["name"] == "FXWallet")
         self.assertEqual(fx["base_balance_micro"], 72_345_678)
+        cal = next(a for a in accts if a["name"] == "Calibrated")
+        self.assertEqual(cal["balance_time"], 1770000000)

@@ -25,7 +25,7 @@ from decimal import Decimal, ROUND_HALF_UP
 DB_PATH = "data/work/account_book_work.db"
 VERSIONS = {"dataDirVersion": 2, "accountBookVersion": 3, "workDatabaseVersion": 52}
 SCALE = 1_000_000
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 REPO_SLUG = "init-new-world/bohe-ab"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 
@@ -193,7 +193,7 @@ CREATE VIEW category_monthly AS
   GROUP BY stat_month,type,category_id,parent_category,category;
 CREATE VIEW account_check AS
   WITH f AS (SELECT af.account_id, count(*) AS n,
-             sum(CASE WHEN coalesce(t.posted_at,0)>=coalesce(a2.balance_time,0) THEN af.delta_micro ELSE 0 END) AS delta,
+             sum(CASE WHEN coalesce(a2.balance_time,0)=0 OR coalesce(t.posted_at,0)>=a2.balance_time THEN af.delta_micro ELSE 0 END) AS delta,
              sum(max(af.delta_micro,0)) AS incoming, sum(min(af.delta_micro,0)) AS outgoing
              FROM account_flows af
              JOIN transactions t ON t.id=af.transaction_id
