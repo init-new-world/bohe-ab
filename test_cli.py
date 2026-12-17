@@ -1,4 +1,6 @@
 """End-to-end tests with a tiny fictional ledger generated entirely in memory."""
+import csv
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -109,3 +111,267 @@ class CliTests(unittest.TestCase):
                 self.cli("--check", success=False)
         self.path.write_bytes(b"bad zip")
         self.cli("--check", success=False)
+
+
+def rich_fixture(path, *, currency="CNY", book_id="0123456789abcdef" * 2, extra_amount=0):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(f"""
+          PRAGMA user_version=52;
+          CREATE TABLE Category(id,parentId,name,type,nTransactionCount,nTotalAmount);
+          INSERT INTO Category VALUES
+            (1,-1,'Food',1,6,-48),
+            (2,1,'Coffee',1,5,-28),
+            (3,-1,'Salary',2,2,{150 + extra_amount}),
+            (4,-1,'Transfer',3,1,15);
+          CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
+            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout);
+          INSERT INTO Account VALUES
+            (10,'Cash',{currency!r},0,0,0,37,37,8,103,-66),
+            (11,'Bank',{currency!r},0,0,0,{65 + extra_amount},{65 + extra_amount},2,{65 + extra_amount},0),
+            (12,'OldWallet',{currency!r},1,0,0,0,0,0,0,0);
+          CREATE TABLE TransactionLink(id,transactionId,linkId,type,nAmount);
+          CREATE TABLE UserTransaction(
+            id,datePosted,nYear,nMonth,nDay,nStatYear,nStatMonth,type,subtype,categoryId,nCategoryName,
+            nParentCategoryId,nParentCategoryName,nProjectName,nMerchant,currencyCode,
+            baseCurrencyCode,amount,baseRate,nBaseAmount,
+            accountId,nAccountName,nAccountAmount,outAccountId,nOutAccountName,nOutAmount,
+            inAccountId,nInAccountName,nInAmount,nIsHidden,recorded,
+            notIncludedInBudget,note);
+          INSERT INTO UserTransaction VALUES
+            (101,1766217600,2025,11,20,2025,11,1,0,1,'Food',-1,'','','',{currency!r},{currency!r},-20,1,-20,10,'Cash',-20,-1,'',0,-1,'',0,0,1,0,'PRIVATE_TEXT'),
+            (102,1768464000,2026,0,15,2026,0,1,0,2,'Coffee',1,'Food','','', {currency!r},{currency!r},-10,1,-10,10,'Cash',-10,-1,'',0,-1,'',0,0,1,0,'PRIVATE_TEXT'),
+            (103,1770278400,2026,1,5,2026,1,1,24,2,'Coffee',1,'Food','','', {currency!r},{currency!r},3,1,3,10,'Cash',3,-1,'',0,-1,'',0,0,1,0,'PRIVATE_TEXT'),
+            (104,1772956800,2026,2,8,2026,2,1,0,2,'Coffee',1,'Food','','', {currency!r},{currency!r},-5,1,-5,10,'Cash',-5,-1,'',0,-1,'',0,1,1,0,'PRIVATE_TEXT'),
+            (105,1773129600,2026,2,10,2026,2,1,0,2,'Coffee',1,'Food','','', {currency!r},{currency!r},-4,1,-4,10,'Cash',-4,-1,'',0,-1,'',0,0,0,0,'PRIVATE_TEXT'),
+            (106,1773302400,2026,2,12,2026,1,1,0,2,'Coffee',1,'Food','','', {currency!r},{currency!r},-12,1,-12,10,'Cash',-12,-1,'',0,-1,'',0,0,1,0,'PRIVATE_TEXT'),
+            (107,1773648000,2026,2,16,2026,2,2,0,3,'Salary',-1,'','','', {currency!r},{currency!r},100,1,100,10,'Cash',100,-1,'',0,-1,'',0,0,1,0,'PRIVATE_TEXT'),
+            (109,1773820800,2026,2,18,2026,2,3,0,4,'Transfer',-1,'','','', {currency!r},{currency!r},15,1,15,-1,'',0,10,'Cash',15,11,'Bank',15,0,1,0,'PRIVATE_TEXT'),
+            (108,1773907200,2026,2,19,2026,2,2,0,3,'Salary',-1,'','','', {currency!r},{currency!r},{50 + extra_amount},1,{50 + extra_amount},11,'Bank',{50 + extra_amount},-1,'',0,-1,'',0,0,1,0,'PRIVATE_TEXT');
+        """)
+        raw = db.serialize()
+    config = dict(bohe_ab.VERSIONS)
+    meta = {"id": book_id, "currencyCode": currency}
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("/demo/config.json", encode(json.dumps(config).encode()))
+        z.writestr("/demo/account_book.json", encode(json.dumps(meta).encode()))
+        z.writestr("/demo/" + bohe_ab.DB_PATH, encode(raw))
+    return raw
+
+
+class SubcommandAndDateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.path = self.tmp / "ledger-202603191200-0123456789abcdef.ab"
+        self.raw = rich_fixture(self.path)
+
+    def cli(self, *args, success=True):
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", bohe_ab.__file__, *args],
+            cwd=self.tmp, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
+        if not success:
+            self.assertTrue(result.stderr.strip())
+        return result.stdout
+
+    def test_info_verify_extract_latest(self):
+        info = json.loads(self.cli("info", self.path))
+        self.assertEqual(info["currency"], "CNY")
+        self.assertEqual(info["counts"]["transactions"], 9)
+        self.assertEqual((info["first_day"], info["last_day"]), ("2025-12-20", "2026-03-19"))
+
+        usd_path = self.tmp / "usd.ab"
+        rich_fixture(usd_path, currency="USD")
+        usd_info = json.loads(self.cli("info", usd_path))
+        self.assertEqual(usd_info["currency"], "USD")
+        self.cli("verify", usd_path, success=False)
+
+        verified = json.loads(self.cli("verify", self.path))
+        self.assertEqual(verified["included"], 7)
+
+        extracted = self.tmp / "out.sqlite"
+        self.cli("extract", self.path, "-o", extracted)
+        self.assertEqual(extracted.read_bytes(), self.raw)
+        self.cli("extract", self.path, "-o", extracted, success=False)
+
+        older = self.tmp / "ledger-202603011200-0123456789abcdef.ab"
+        rich_fixture(older, extra_amount=10)
+        latest = json.loads(self.cli("latest", self.tmp, "--book", "0123456789abcdef"))
+        self.assertEqual(latest["name"], self.path.name)
+        self.assertEqual(latest["timestamp"], "202603191200")
+        self.assertEqual(self.cli("latest", self.tmp, "--book", "0123456789abcdef", "--format", "text").strip(), str(self.path))
+
+    def test_date_and_period_filters(self):
+        day_data = json.loads(self.cli("transactions", self.path, "--day", "2026-01-15", "--format", "json"))
+        self.assertEqual([r["id"] for r in day_data["transactions"]], ["102"])
+        self.assertEqual(day_data["window"], {"field": "day", "from": "2026-01-15", "to": "2026-01-15"})
+
+        date_alias = json.loads(self.cli("transactions", self.path, "--date", "2026-03-19", "--format", "json"))
+        self.assertEqual([r["id"] for r in date_alias["transactions"]], ["108"])
+
+        rng = json.loads(self.cli("transactions", self.path, "--from", "2026-01", "--to", "2026-02", "--format", "json"))
+        self.assertEqual([r["id"] for r in rng["transactions"]], ["102", "103"])
+
+        stat_rng = json.loads(self.cli(
+            "transactions", self.path, "--from", "2026-02", "--to", "2026-02",
+            "--date-field", "stat-month", "--format", "json",
+        ))
+        self.assertEqual([r["id"] for r in stat_rng["transactions"]], ["103", "106"])
+
+        self.assertEqual(
+            [r["id"] for r in json.loads(self.cli("transactions", self.path, "--month", "2025-12", "--format", "json"))["transactions"]],
+            ["101"],
+        )
+        self.assertEqual(
+            [r["id"] for r in json.loads(self.cli("transactions", self.path, "--year", "2025", "--format", "json"))["transactions"]],
+            ["101"],
+        )
+        self.assertEqual(
+            [r["id"] for r in json.loads(self.cli("transactions", self.path, "--last", "7d", "--as-of", "latest", "--format", "json"))["transactions"]],
+            ["107", "109", "108"],
+        )
+        self.assertEqual(
+            [r["id"] for r in json.loads(self.cli("transactions", self.path, "--last", "2w", "--as-of", "latest", "--format", "json"))["transactions"]],
+            ["104", "105", "106", "107", "109", "108"],
+        )
+        self.assertEqual(
+            json.loads(self.cli("transactions", self.path, "--last", "3m", "--as-of", "2026-03-19", "--format", "json"))["count"],
+            9,
+        )
+        self.assertEqual(
+            json.loads(self.cli("transactions", self.path, "--last", "1y", "--as-of", "2026-03-19", "--format", "json"))["count"],
+            9,
+        )
+
+        expected_periods = {
+            "today": ["108"],
+            "yesterday": ["109"],
+            "this-week": ["107", "109", "108"],
+            "last-week": ["105", "106"],
+            "this-month": ["104", "105", "106", "107", "109", "108"],
+            "last-month": ["103"],
+            "this-quarter": ["102", "103", "104", "105", "106", "107", "109", "108"],
+            "last-quarter": ["101"],
+            "this-year": ["102", "103", "104", "105", "106", "107", "109", "108"],
+            "last-year": ["101"],
+        }
+        for period, expected_ids in expected_periods.items():
+            with self.subTest(period=period):
+                got = json.loads(self.cli(
+                    "transactions", self.path, "--period", period, "--as-of", "2026-03-19", "--format", "json"
+                ))
+                self.assertEqual([r["id"] for r in got["transactions"]], expected_ids)
+
+        # Filters & formatting
+        filtered = json.loads(self.cli(
+            "transactions", self.path, "--month", "2026-03", "--type", "expense",
+            "--category", "Food", "--account", "Cash", "--included-only", "--desc", "--limit", "1", "--format", "json",
+        ))
+        self.assertEqual([r["id"] for r in filtered["transactions"]], ["106"])
+        jsonl_out = self.cli("transactions", self.path, "--day", "2026-03-16")
+        self.assertNotIn("PRIVATE_TEXT", jsonl_out)
+        self.assertEqual([json.loads(line)["id"] for line in jsonl_out.splitlines()], ["107"])
+
+        csv_out = self.cli("transactions", self.path, "--day", "2026-03-16", "--format", "csv")
+        self.assertFalse(csv_out.startswith("\ufeff"))
+        rows = list(csv.reader(io.StringIO(csv_out)))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][0], "tx_107")
+
+        # Legacy CLI + date filter compatibility
+        legacy_sum = json.loads(self.cli(self.path, "--summary", "--last", "7d", "--as-of", "latest"))
+        self.assertEqual(legacy_sum["months"][0]["income_micro"], 150_000_000)
+        legacy_jsonl = self.cli(self.path, "--jsonl", "--day", "2026-01-15")
+        self.assertEqual([json.loads(line)["id"] for line in legacy_jsonl.splitlines()], ["102"])
+
+        # Invalid filter combinations
+        for bad in (
+            ("--day", "2026-01-15", "--month", "2026-01"),
+            ("--from", "2026-03-01", "--to", "2026-02-01"),
+            ("--last", "3x"),
+            ("--as-of", "2026-03-19"),
+            ("--day", "2026-03-15", "--date-field", "stat-month"),
+        ):
+            with self.subTest(bad=bad):
+                self.cli("transactions", self.path, *bad, success=False)
+
+    def test_accounts_categories_summary_query_export(self):
+        all_acc = json.loads(self.cli("accounts", self.path))
+        self.assertEqual(all_acc["count"], 3)
+        active_acc = json.loads(self.cli("accounts", self.path, "--active-only"))
+        self.assertEqual([a["name"] for a in active_acc["accounts"]], ["Bank", "Cash"])
+        self.assertEqual(len(self.cli("accounts", self.path, "--format", "jsonl").splitlines()), 3)
+        self.assertEqual(len(list(csv.reader(io.StringIO(self.cli("accounts", self.path, "--format", "csv"))))), 4)
+
+        cats = json.loads(self.cli("categories", self.path, "--type", "expense"))
+        self.assertEqual([c["name"] for c in cats["categories"]], ["Food", "Coffee"])
+        self.assertEqual(len(self.cli("categories", self.path, "--format", "jsonl").splitlines()), 4)
+        self.assertEqual(len(list(csv.reader(io.StringIO(self.cli("categories", self.path, "--format", "csv"))))), 5)
+
+        by_day = json.loads(self.cli("summary", self.path, "--last", "7d", "--as-of", "latest", "--group-by", "day"))
+        self.assertEqual(by_day["totals"]["income_micro"], 150_000_000)
+        self.assertEqual(by_day["totals"]["transfer_rows"], 1)
+        self.assertEqual([r["day"] for r in by_day["rows"]], ["2026-03-16", "2026-03-18", "2026-03-19"])
+
+        by_year = json.loads(self.cli("summary", self.path, "--group-by", "year"))
+        self.assertEqual([r["year"] for r in by_year["rows"]], ["2025", "2026"])
+
+        by_parent = json.loads(self.cli("summary", self.path, "--group-by", "parent-category"))
+        food_row = next(r for r in by_parent["rows"] if r["category"] == "Food")
+        self.assertEqual(food_row["signed_micro"], -39_000_000)
+
+        by_cat = json.loads(self.cli("summary", self.path, "--group-by", "category", "--format", "json"))
+        self.assertTrue(any(r["category"] == "Coffee" and r["signed_micro"] == -19_000_000 for r in by_cat["rows"]))
+
+        by_acc = json.loads(self.cli("summary", self.path, "--last", "7d", "--as-of", "latest", "--group-by", "account"))
+        self.assertEqual(len(by_acc["rows"]), 2)
+        self.assertNotIn("totals", by_acc)
+
+        total_only = json.loads(self.cli("summary", self.path, "--period", "last-quarter", "--as-of", "2026-03-19", "--group-by", "total"))
+        self.assertEqual(total_only["totals"]["expense_micro"], 20_000_000)
+
+        for grp in ("month", "day", "year", "category", "parent-category", "account", "total"):
+            with self.subTest(grp=grp):
+                csv_text = self.cli("summary", self.path, "--group-by", grp, "--format", "csv")
+                self.assertGreaterEqual(len(list(csv.reader(io.StringIO(csv_text)))), 2)
+
+        # Read-only query on analysis and raw DBs
+        q_analysis = json.loads(self.cli("query", self.path, "SELECT count(*) AS n FROM included", "--limit", "1"))
+        self.assertEqual(q_analysis["rows"], [{"n": 7}])
+        q_raw = json.loads(self.cli("query", self.path, "SELECT id, note FROM UserTransaction WHERE id=101", "--db", "raw"))
+        self.assertEqual(q_raw["rows"], [{"id": 101, "note": "PRIVATE_TEXT"}])
+        self.cli("query", self.path, "SELECT count(*) FROM UserTransaction", success=False)
+        for unsafe_sql in (
+            "DELETE FROM transactions",
+            "CREATE TABLE hack(x INT)",
+            "ATTACH DATABASE ':memory:' AS x",
+            "PRAGMA user_version=1",
+        ):
+            with self.subTest(sql=unsafe_sql):
+                self.cli("query", self.path, unsafe_sql, success=False)
+
+        # SHA-256 idempotent export
+        out_root = self.tmp / "export_out"
+        first = json.loads(self.cli("export", self.path, "--out", out_root))
+        self.assertEqual(first["status"], "updated")
+        second = json.loads(self.cli("export", self.path, "--out", out_root))
+        self.assertEqual(second["status"], "unchanged")
+        third = json.loads(self.cli("export", self.path, "--out", out_root, "--details"))
+        self.assertEqual(third["status"], "updated")
+        forced = json.loads(self.cli("export", self.path, "--out", out_root, "--details", "--force"))
+        self.assertEqual(forced["status"], "updated")
+
+        updated_ab = self.tmp / "updated.ab"
+        rich_fixture(updated_ab, extra_amount=5)
+        fourth = json.loads(self.cli("export", updated_ab, "--out", out_root))
+        self.assertEqual(fourth["status"], "updated")
+        self.assertEqual(fourth["previous_sha256"], first["sha256"])
+
+        other_book = self.tmp / "other.ab"
+        rich_fixture(other_book, book_id="fedcba9876543210" * 2)
+        # Same first-10 prefix won't collide; test exact colliding prefix
+        colliding_book = self.tmp / "colliding.ab"
+        rich_fixture(colliding_book, book_id="0123456789" + "f" * 22)
+        self.cli("export", colliding_book, "--out", out_root, success=False)

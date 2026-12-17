@@ -18,6 +18,7 @@ Releases = "https://github.com/init-new-world/bohe-ab/releases"
 
 [project.scripts]
 bohe-ab = "bohe_ab:main"
+bohe = "bohe_ab:main"
 
 [tool.setuptools]
 py-modules = ["bohe_ab"]

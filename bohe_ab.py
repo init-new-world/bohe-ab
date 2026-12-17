@@ -1,6 +1,9 @@
 """Local reader for Bohe .ab snapshots. Python 3.11+, standard library only."""
 import argparse
+import base64
+import calendar
 import csv
+from datetime import date, timedelta
 import hashlib
 import io
 import json
@@ -18,7 +21,19 @@ from decimal import Decimal, ROUND_HALF_UP
 DB_PATH = "data/work/account_book_work.db"
 VERSIONS = {"dataDirVersion": 2, "accountBookVersion": 3, "workDatabaseVersion": 52}
 SCALE = 1_000_000
-__version__ = "0.1.2"
+__version__ = "0.2.0"
+
+SUBCOMMANDS = {
+    "info", "verify", "extract", "transactions", "accounts",
+    "categories", "summary", "query", "latest", "export",
+}
+TYPE_ALIASES = {"1": 1, "2": 2, "3": 3, "expense": 1, "income": 2, "transfer": 3}
+PERIODS = (
+    "today", "yesterday", "this-week", "last-week",
+    "this-month", "last-month", "this-quarter", "last-quarter",
+    "this-year", "last-year",
+)
+RAW_TABLES = ("UserTransaction", "Account", "Category", "TransactionLink")
 
 
 def require(ok, message):
@@ -60,6 +75,7 @@ def unpack(path, book=None):
         roots = [n[:-len(DB_PATH)] for n in members if n.endswith("/" + DB_PATH)]
         require(len(roots) == 1, "备份必须含一个工作数据库")
         root = roots[0]
+
         # Names may start with '/'. Never turn archive names into disk paths.
         def read(name, limit=1024**2):
             key = root + name
@@ -70,7 +86,8 @@ def unpack(path, book=None):
 
         for info in archive.infolist():
             if info.filename.startswith(root + DB_PATH) and info.filename != root + DB_PATH:
-                require(not info.file_size, "数据库存在非空附属文件，无法确认快照一致性")
+                require(not info.file_size,
+                        f"数据库存在非空附属文件 {info.filename} ({info.file_size} bytes)，无法确认快照一致性")
         config = json.loads(read("config.json"))
         meta = json.loads(read("account_book.json"))
         require(isinstance(meta, dict) and isinstance(config, dict), "元数据格式异常")
@@ -125,6 +142,7 @@ CREATE TABLE transactions(
   in_id TEXT, in_account TEXT, in_micro INTEGER,
   hidden INTEGER, recorded INTEGER, excluded_budget INTEGER);
 CREATE INDEX tx_month ON transactions(stat_month,type);
+CREATE INDEX tx_day ON transactions(day,type);
 CREATE INDEX tx_category ON transactions(category_id);
 CREATE TABLE links(
   id TEXT PRIMARY KEY, transaction_id TEXT REFERENCES transactions,
@@ -185,6 +203,22 @@ QUERIES = {
     "links": "SELECT id,transactionId,linkId,type,nAmount FROM TransactionLink",
 }
 
+SUMMARY_AGG_SQL = """
+  count(*) AS rows,
+  coalesce(sum(CASE WHEN type=2 THEN base_micro ELSE 0 END), 0) AS income_micro,
+  coalesce(sum(CASE WHEN type=1 AND base_micro<0 THEN -base_micro ELSE 0 END), 0) AS gross_expense_micro,
+  coalesce(sum(CASE WHEN type=1 AND base_micro>0 THEN base_micro ELSE 0 END), 0) AS offset_micro,
+  coalesce(sum(CASE WHEN type=1 THEN -base_micro ELSE 0 END), 0) AS expense_micro,
+  coalesce(sum(CASE WHEN type IN (1,2) THEN base_micro ELSE 0 END), 0) AS net_micro,
+  coalesce(sum(CASE WHEN type=3 THEN 1 ELSE 0 END), 0) AS transfer_rows
+"""
+
+DETAIL_CSV_HEADERS = [
+    "交易ID", "日期", "统计月", "类型", "子类型", "父分类", "分类", "商家", "项目",
+    "账户", "转出账户", "转入账户", "原币", "原币金额", "本位金额_CNY",
+    "隐藏", "已记录", "不计预算",
+]
+
 
 def build(src, dst, metadata):
     require(not src.execute("""SELECT 1 FROM UserTransaction WHERE baseCurrencyCode IS NOT 'CNY'
@@ -224,7 +258,7 @@ def yuan(n):
     return str((Decimal(n) / SCALE).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-def csv_text(head, rows):
+def csv_string(head, rows):
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow(head)
@@ -232,7 +266,30 @@ def csv_text(head, rows):
         # Escape untrusted text for spreadsheets. SQL retains the exact source strings.
         writer.writerow("'" + x if isinstance(x, str) and x.lstrip().startswith(("=", "+", "-", "@"))
                         else x for x in row)
-    return output.getvalue().encode("utf-8-sig")
+    return output.getvalue()
+
+
+def csv_text(head, rows):
+    return csv_string(head, rows).encode("utf-8-sig")
+
+
+def emit_csv(head, rows):
+    sys.stdout.write(csv_string(head, rows))
+
+
+def json_safe(value):
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "base64:" + base64.b64encode(bytes(value)).decode("ascii")
+    return value
+
+
+def emit_json(data):
+    print(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2))
+
+
+def emit_jsonl(rows):
+    for row in rows:
+        print(json.dumps(row, ensure_ascii=False, allow_nan=False))
 
 
 def monthly_csv(db):
@@ -241,14 +298,16 @@ def monthly_csv(db):
                      db.execute("SELECT * FROM monthly ORDER BY month")))
 
 
-def detail_csv(db):
-    rows = db.execute("""SELECT 'tx_'||id,day,stat_month,type,subtype,parent_category,category,
+def detail_rows(db, where_sql="", params=(), order_sql="posted_at,id", limit_sql=""):
+    rows = db.execute(f"""SELECT 'tx_'||id,day,stat_month,type,subtype,parent_category,category,
             merchant,project,account,out_account,in_account,currency,amount,base_micro,
-            hidden,recorded,excluded_budget FROM transactions ORDER BY posted_at,id""")
-    return csv_text(["交易ID", "日期", "统计月", "类型", "子类型", "父分类", "分类", "商家", "项目",
-                     "账户", "转出账户", "转入账户", "原币", "原币金额", "本位金额_CNY",
-                     "隐藏", "已记录", "不计预算"],
-                    ([*row[:14], Decimal(row[14]) / SCALE, *row[15:]] for row in rows))
+            hidden,recorded,excluded_budget FROM transactions {where_sql}
+            ORDER BY {order_sql} {limit_sql}""", params)
+    return ([*row[:14], Decimal(row[14]) / SCALE, *row[15:]] for row in rows)
+
+
+def detail_csv(db):
+    return csv_text(DETAIL_CSV_HEADERS, detail_rows(db))
 
 
 def replace(path, content):
@@ -263,20 +322,247 @@ def replace(path, content):
             temp.unlink(missing_ok=True)
 
 
-def stream_report(db, mode):
-    db.row_factory = sqlite3.Row
-    if mode == "summary":
-        months = [dict(row) for row in db.execute("SELECT * FROM monthly ORDER BY month")]
-        print(json.dumps({"currency": "CNY", "scale": SCALE, "months": months}))
+def parse_exact_day(text):
+    require(isinstance(text, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", text),
+            f"无效日期: {text}（应为 YYYY-MM-DD）")
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"无效日期: {text}（{exc}）") from exc
+
+
+def parse_bound(text, *, is_end):
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return parse_exact_day(text), "day"
+    if re.fullmatch(r"\d{4}-\d{2}", text):
+        year, month = map(int, text.split("-"))
+        require(1 <= month <= 12, f"无效月份: {text}")
+        day = calendar.monthrange(year, month)[1] if is_end else 1
+        return date(year, month, day), "month"
+    if re.fullmatch(r"\d{4}", text):
+        year = int(text)
+        require(1 <= year <= 9999, f"无效年份: {text}")
+        return (date(year, 12, 31) if is_end else date(year, 1, 1)), "year"
+    raise ValueError(f"无效日期: {text}（支持 YYYY-MM-DD、YYYY-MM、YYYY）")
+
+
+def shift_months(anchor, months):
+    total = (anchor.year * 12 + (anchor.month - 1)) + months
+    year, month_zero = divmod(total, 12)
+    require(1 <= year <= 9999, "日期超出有效年份范围")
+    month = month_zero + 1
+    return date(year, month, min(anchor.day, calendar.monthrange(year, month)[1]))
+
+
+def resolve_window(args, *, latest_day=None, today=None):
+    day = getattr(args, "day", None)
+    month = getattr(args, "month", None)
+    year = getattr(args, "year", None)
+    from_date = getattr(args, "from_date", None)
+    to_date = getattr(args, "to_date", None)
+    last = getattr(args, "last", None)
+    period = getattr(args, "period", None)
+    as_of = getattr(args, "as_of", None)
+    date_field = getattr(args, "date_field", "day") or "day"
+
+    active = sum(bool(x) for x in (day, month, year, last, period, from_date or to_date))
+    if not active:
+        require(not as_of, "--as-of 仅能与 --last 或 --period 配合使用")
+        return None
+    require(active == 1, "--day/--month/--year/--last/--period 与 --from/--to 不能同时使用")
+    if as_of:
+        require(bool(last or period), "--as-of 仅能与 --last 或 --period 配合使用")
+
+    anchor = None
+    if last or period:
+        if as_of == "latest":
+            require(latest_day, "账本中没有可用交易日期，无法使用 --as-of latest")
+            anchor = parse_exact_day(latest_day)
+        elif as_of:
+            anchor = parse_exact_day(as_of)
+        else:
+            anchor = today or date.today()
+
+    start = end = None
+    is_day_granular = False
+    if day:
+        start = end = parse_exact_day(day)
+        is_day_granular = True
+    elif month:
+        require(re.fullmatch(r"\d{4}-\d{2}", month), f"无效月份: {month}（应为 YYYY-MM）")
+        start, _ = parse_bound(month, is_end=False)
+        end, _ = parse_bound(month, is_end=True)
+    elif year:
+        require(re.fullmatch(r"\d{4}", year), f"无效年份: {year}（应为 YYYY）")
+        start, _ = parse_bound(year, is_end=False)
+        end, _ = parse_bound(year, is_end=True)
+    elif from_date or to_date:
+        sg = eg = None
+        if from_date:
+            start, sg = parse_bound(from_date, is_end=False)
+        if to_date:
+            end, eg = parse_bound(to_date, is_end=True)
+        if start and end:
+            require(start <= end, "开始日期不能晚于结束日期")
+        is_day_granular = (sg == "day" or eg == "day")
+    elif last:
+        match = re.fullmatch(r"([1-9]\d*)([dwmy])", last, re.I)
+        require(match, "无效的 --last 格式，示例: 7d、2w、3m、1y")
+        n, unit = int(match[1]), match[2].lower()
+        if unit == "d":
+            start, end = anchor - timedelta(days=n - 1), anchor
+        elif unit == "w":
+            start, end = anchor - timedelta(days=7 * n - 1), anchor
+        elif unit == "m":
+            start, end = shift_months(anchor, -n) + timedelta(days=1), anchor
+        else:
+            start, end = shift_months(anchor, -12 * n) + timedelta(days=1), anchor
+        is_day_granular = True
+    elif period:
+        if period == "today":
+            start = end = anchor
+            is_day_granular = True
+        elif period == "yesterday":
+            start = end = anchor - timedelta(days=1)
+            is_day_granular = True
+        elif period == "this-week":
+            start = anchor - timedelta(days=anchor.weekday())
+            end = start + timedelta(days=6)
+            is_day_granular = True
+        elif period == "last-week":
+            start = anchor - timedelta(days=anchor.weekday() + 7)
+            end = start + timedelta(days=6)
+            is_day_granular = True
+        elif period == "this-month":
+            start = anchor.replace(day=1)
+            end = date(anchor.year, anchor.month, calendar.monthrange(anchor.year, anchor.month)[1])
+        elif period == "last-month":
+            start = shift_months(anchor.replace(day=1), -1)
+            end = date(start.year, start.month, calendar.monthrange(start.year, start.month)[1])
+        elif period == "this-quarter":
+            q1 = ((anchor.month - 1) // 3) * 3 + 1
+            q3 = q1 + 2
+            start = date(anchor.year, q1, 1)
+            end = date(anchor.year, q3, calendar.monthrange(anchor.year, q3)[1])
+        elif period == "last-quarter":
+            cur_q1 = date(anchor.year, ((anchor.month - 1) // 3) * 3 + 1, 1)
+            start = shift_months(cur_q1, -3)
+            pq3 = start.month + 2
+            end = date(start.year, pq3, calendar.monthrange(start.year, pq3)[1])
+        elif period == "this-year":
+            start, end = date(anchor.year, 1, 1), date(anchor.year, 12, 31)
+        elif period == "last-year":
+            start, end = date(anchor.year - 1, 1, 1), date(anchor.year - 1, 12, 31)
+
+    if date_field == "stat-month":
+        require(not is_day_granular, "--date-field stat-month 仅支持按月/季/年粒度筛选，按日筛选请使用 --date-field day")
+        sql_from = start.strftime("%Y-%m") if start else None
+        sql_to = end.strftime("%Y-%m") if end else None
+        column = "stat_month"
     else:
-        for row in db.execute("SELECT * FROM transactions ORDER BY posted_at,id"):
+        sql_from = start.isoformat() if start else None
+        sql_to = end.isoformat() if end else None
+        column = "day"
+
+    result = {"field": date_field, "column": column, "from": sql_from, "to": sql_to}
+    if anchor is not None:
+        result["anchor"] = anchor.isoformat()
+    return result
+
+
+def window_clause(window, prefix=""):
+    if not window:
+        return [], []
+    clauses, params = [], []
+    col = f"{prefix}{window['column']}"
+    if window["from"] is not None:
+        clauses.append(f"{col} >= ?")
+        params.append(window["from"])
+    if window["to"] is not None:
+        clauses.append(f"{col} <= ?")
+        params.append(window["to"])
+    return clauses, params
+
+
+def public_window(window):
+    if not window:
+        return None
+    return {k: v for k, v in window.items() if k != "column" and v is not None}
+
+
+def stream_report(db, mode, window=None):
+    db.row_factory = sqlite3.Row
+    clauses, params = window_clause(window)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    if mode == "summary":
+        if window:
+            sql = f"""SELECT stat_month AS month, {SUMMARY_AGG_SQL}
+                      FROM included {where_sql} GROUP BY stat_month ORDER BY stat_month"""
+        else:
+            sql = "SELECT * FROM monthly ORDER BY month"
+        months = [dict(row) for row in db.execute(sql, params)]
+        payload = {"currency": "CNY", "scale": SCALE}
+        if window:
+            payload["window"] = public_window(window)
+        payload["months"] = months
+        print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    else:
+        for row in db.execute(f"SELECT * FROM transactions {where_sql} ORDER BY posted_at,id", params):
             print(json.dumps(dict(row), ensure_ascii=False, allow_nan=False))
+
+
+def export_snapshot(path, meta, raw, digest, dst, stats, out_root, *, details=False, raw_flag=False, force=False):
+    out = out_root / meta["id"][:10]
+    db_path = out / "analysis.sqlite"
+    target_paths = [db_path, out / "monthly.csv"]
+    if details:
+        target_paths.append(out / "transactions.csv")
+    if raw_flag:
+        target_paths.append(out / "account_book_work.db")
+    require(all(target.resolve() != path.resolve() for target in target_paths), "输出路径与备份重合")
+    if db_path.exists():
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as previous:
+            old = dict(previous.execute("SELECT key,value FROM metadata"))
+            require(old.get("book_id") == meta["id"], "输出位置已有另一账本")
+        if not force and old.get("sha256") == digest and all(target.exists() for target in target_paths):
+            stats["status"] = "unchanged"
+            stats["files"] = [str(target) for target in target_paths]
+            return
+        if old.get("sha256") and old.get("sha256") != digest:
+            stats["previous_sha256"] = old["sha256"]
+    out.mkdir(parents=True, exist_ok=True)
+    files = {db_path: dst.serialize(), out / "monthly.csv": monthly_csv(dst)}
+    if details:
+        files[out / "transactions.csv"] = detail_csv(dst)
+    if raw_flag:
+        files[out / "account_book_work.db"] = raw
+    for target, payload in files.items():
+        replace(target, payload)
+    stats["status"] = "updated"
+    stats["files"] = [str(target) for target in target_paths]
+
+
+def build_analysis(source, book):
+    path = choose(source, book)
+    meta, config, raw, digest = unpack(path, book)
+    require(meta.get("currencyCode") == "CNY", "当前报表只支持 CNY 本位币，可用 extract 导出原库或 info 查看摘要")
+    info = {"book_id": meta["id"], "currency": meta["currencyCode"],
+            "sha256": digest, "source": path.name, **VERSIONS}
+    src = connect_snapshot(raw)
+    dst = sqlite3.connect(":memory:")
+    try:
+        stats = build(src, dst, info)
+        return path, meta, config, raw, digest, dst, stats
+    except BaseException:
+        dst.close()
+        raise
+    finally:
+        src.close()
 
 
 def run(args):
     path = choose(args.source, args.book)
     meta, config, raw, digest = unpack(path, args.book)
-    out = args.out / meta["id"][:10]
     info = {"book_id": meta["id"], "currency": meta["currencyCode"],
             "sha256": digest, "source": path.name, **VERSIONS}
     with closing(connect_snapshot(raw)) as src, closing(sqlite3.connect(":memory:")) as dst:
@@ -287,38 +573,502 @@ def run(args):
             return
         require(meta["currencyCode"] == "CNY", "当前报表只支持 CNY 本位币，可用 --extract 导出原库")
         stats = build(src, dst, info)
+        window = resolve_window(args, latest_day=stats["last_day"])
         if args.stream:
-            stream_report(dst, args.stream)
+            stream_report(dst, args.stream, window=window)
             return
+        require(window is None, "日期筛选仅支持 --summary、--jsonl 或对应子命令")
         if not args.check:
-            out.mkdir(parents=True, exist_ok=True)
-            db_path = out / "analysis.sqlite"
-            if db_path.exists():
-                with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as previous:
-                    old = dict(previous.execute("SELECT key,value FROM metadata"))
-                    require(old.get("book_id") == meta["id"], "输出位置已有另一账本")
-            files = {db_path: dst.serialize(), out / "monthly.csv": monthly_csv(dst)}
-            if args.details:
-                files[out / "transactions.csv"] = detail_csv(dst)
-            if args.raw:
-                files[out / "account_book_work.db"] = raw
-            require(all(target.resolve() != path.resolve() for target in files), "输出路径与备份重合")
-            for target, payload in files.items():
-                replace(target, payload)
-            stats["files"] = [str(p) for p in files]
+            export_snapshot(
+                path, meta, raw, digest, dst, stats, args.out,
+                details=getattr(args, "details", False),
+                raw_flag=getattr(args, "raw", False),
+                force=getattr(args, "force", False),
+            )
     print(json.dumps({"source": path.name, "sha256": digest, "versions": VERSIONS,
                       "currency": meta["currencyCode"], **stats}, ensure_ascii=False, indent=2))
 
 
-def main():
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+def cmd_info(args):
+    path = choose(args.source, args.book)
+    meta, config, raw, digest = unpack(path, args.book)
+    with closing(connect_snapshot(raw)) as src:
+        counts = {
+            "transactions": src.execute("SELECT count(*) FROM UserTransaction").fetchone()[0],
+            "accounts": src.execute("SELECT count(*) FROM Account").fetchone()[0],
+            "categories": src.execute("SELECT count(*) FROM Category").fetchone()[0],
+            "links": src.execute("SELECT count(*) FROM TransactionLink").fetchone()[0],
+        }
+        first_day, last_day = src.execute("""
+            SELECT min(printf('%04d-%02d-%02d', nYear, nMonth+1, nDay)),
+                   max(printf('%04d-%02d-%02d', nYear, nMonth+1, nDay))
+            FROM UserTransaction
+            WHERE nYear IS NOT NULL AND nMonth BETWEEN 0 AND 11 AND nDay IS NOT NULL
+        """).fetchone()
+    emit_json({
+        "source": path.name,
+        "path": str(path),
+        "sha256": digest,
+        "book_id": meta["id"],
+        "currency": meta.get("currencyCode"),
+        "versions": config,
+        "counts": counts,
+        "first_day": first_day,
+        "last_day": last_day,
+    })
+
+
+def cmd_verify(args):
+    path, meta, config, _, digest, dst, stats = build_analysis(args.source, args.book)
+    with closing(dst):
+        emit_json({
+            "source": path.name,
+            "sha256": digest,
+            "versions": config,
+            "currency": meta["currencyCode"],
+            **stats,
+        })
+
+
+def cmd_extract(args):
+    path = choose(args.source, args.book)
+    _, _, raw, digest = unpack(path, args.book)
+    with closing(connect_snapshot(raw)):
+        with args.output.open("xb") as output:
+            output.write(raw)
+    emit_json({"database": str(args.output), "sha256": digest})
+
+
+def cmd_latest(args):
+    path = choose(args.source, args.book)
+    meta, _, _, digest = unpack(path, args.book)
+    match = re.fullmatch(r".+-(\d{12})-[0-9a-f]+\.ab", path.name, re.I)
+    timestamp = match[1] if match else None
+    if args.format == "text":
+        print(str(path))
+        return
+    emit_json({
+        "path": str(path),
+        "name": path.name,
+        "book_id": meta["id"],
+        "timestamp": timestamp,
+        "sha256": digest,
+    })
+
+
+def cmd_transactions(args):
+    if args.limit is not None:
+        require(args.limit >= 0, "--limit 不能为负数")
+    _, _, _, _, _, dst, stats = build_analysis(args.source, args.book)
+    with closing(dst):
+        window = resolve_window(args, latest_day=stats["last_day"])
+        clauses, params = window_clause(window)
+        if args.included_only:
+            clauses.append("recorded = 1 AND hidden = 0")
+        if args.tx_type:
+            tx_type = TYPE_ALIASES.get(args.tx_type.lower())
+            require(tx_type is not None, f"无效交易类型: {args.tx_type}（支持 expense/income/transfer 或 1/2/3）")
+            clauses.append("type = ?")
+            params.append(tx_type)
+        if args.category:
+            clauses.append("(category = ? OR parent_category = ? OR category_id = ? OR parent_id = ?)")
+            params.extend([args.category] * 4)
+        if args.account:
+            clauses.append("(account = ? OR out_account = ? OR in_account = ? OR account_id = ? OR out_id = ? OR in_id = ?)")
+            params.extend([args.account] * 6)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_sql = "day DESC, posted_at DESC, id DESC" if args.desc else "posted_at, id"
+        limit_sql = f"LIMIT {int(args.limit)}" if args.limit is not None else ""
+
+        if args.format == "csv":
+            emit_csv(DETAIL_CSV_HEADERS, detail_rows(dst, where_sql, params, order_sql, limit_sql))
+            return
+
+        dst.row_factory = sqlite3.Row
+        rows = [dict(row) for row in dst.execute(
+            f"SELECT * FROM transactions {where_sql} ORDER BY {order_sql} {limit_sql}", params)]
+        if args.format == "jsonl":
+            emit_jsonl(rows)
+            return
+        payload = {"currency": "CNY", "scale": SCALE}
+        if window:
+            payload["window"] = public_window(window)
+        payload["count"] = len(rows)
+        payload["transactions"] = rows
+        emit_json(payload)
+
+
+def cmd_accounts(args):
+    _, _, _, _, _, dst, _ = build_analysis(args.source, args.book)
+    with closing(dst):
+        where_sql = "WHERE hidden = 0" if args.active_only else ""
+        dst.row_factory = sqlite3.Row
+        rows = [dict(row) for row in dst.execute(
+            f"SELECT * FROM accounts {where_sql} ORDER BY hidden, kind, name, id")]
+        if args.format == "jsonl":
+            emit_jsonl(rows)
+            return
+        if args.format == "csv":
+            emit_csv(
+                ["账户ID", "账户名", "币种", "隐藏", "类型", "期初余额", "当前余额", "本位余额_CNY", "交易笔数", "总流入", "总流出"],
+                ([r["id"], r["name"], r["currency"], r["hidden"], r["kind"],
+                  Decimal(r["opening_micro"]) / SCALE,
+                  Decimal(r["balance_micro"]) / SCALE,
+                  Decimal(r["base_balance_micro"]) / SCALE,
+                  r["expected_count"],
+                  Decimal(r["expected_in_micro"]) / SCALE,
+                  Decimal(r["expected_out_micro"]) / SCALE] for r in rows),
+            )
+            return
+        emit_json({"currency": "CNY", "scale": SCALE, "count": len(rows), "accounts": rows})
+
+
+def cmd_categories(args):
+    _, _, _, _, _, dst, _ = build_analysis(args.source, args.book)
+    with closing(dst):
+        clauses, params = [], []
+        if args.tx_type:
+            tx_type = TYPE_ALIASES.get(args.tx_type.lower())
+            require(tx_type is not None, f"无效分类类型: {args.tx_type}（支持 expense/income/transfer 或 1/2/3）")
+            clauses.append("c.type = ?")
+            params.append(tx_type)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        dst.row_factory = sqlite3.Row
+        rows = [dict(row) for row in dst.execute(f"""
+            SELECT c.id, c.parent_id, p.name AS parent_name, c.name, c.type,
+                   c.expected_count, c.expected_micro
+            FROM categories c LEFT JOIN categories p ON c.parent_id = p.id
+            {where_sql}
+            ORDER BY c.type, coalesce(p.name, c.name), c.parent_id IS NOT NULL, c.name, c.id
+        """, params)]
+        if args.format == "jsonl":
+            emit_jsonl(rows)
+            return
+        if args.format == "csv":
+            emit_csv(
+                ["分类ID", "父分类ID", "父分类", "分类名", "类型", "交易笔数", "合计金额_CNY"],
+                ([r["id"], r["parent_id"], r["parent_name"], r["name"], r["type"],
+                  r["expected_count"], Decimal(r["expected_micro"]) / SCALE] for r in rows),
+            )
+            return
+        emit_json({"currency": "CNY", "scale": SCALE, "count": len(rows), "categories": rows})
+
+
+def cmd_summary(args):
+    _, _, _, _, _, dst, stats = build_analysis(args.source, args.book)
+    with closing(dst):
+        window = resolve_window(args, latest_day=stats["last_day"])
+        clauses, params = window_clause(window)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        dst.row_factory = sqlite3.Row
+        totals = dict(dst.execute(f"SELECT {SUMMARY_AGG_SQL} FROM included {where_sql}", params).fetchone())
+
+        group_by = args.group_by
+        if group_by == "month":
+            rows = [dict(r) for r in dst.execute(
+                f"SELECT stat_month AS month, {SUMMARY_AGG_SQL} FROM included {where_sql} GROUP BY stat_month ORDER BY stat_month",
+                params)]
+        elif group_by == "day":
+            rows = [dict(r) for r in dst.execute(
+                f"SELECT day, {SUMMARY_AGG_SQL} FROM included {where_sql} GROUP BY day ORDER BY day",
+                params)]
+        elif group_by == "year":
+            expr = "substr(stat_month, 1, 4)" if window and window["field"] == "stat-month" else "substr(day, 1, 4)"
+            rows = [dict(r) for r in dst.execute(
+                f"SELECT {expr} AS year, {SUMMARY_AGG_SQL} FROM included {where_sql} GROUP BY {expr} ORDER BY year",
+                params)]
+        elif group_by == "category":
+            cat_clauses = [*clauses, "type IN (1, 2)"]
+            cat_where = f"WHERE {' AND '.join(cat_clauses)}"
+            rows = [dict(r) for r in dst.execute(f"""
+                SELECT type, category_id, parent_category, category,
+                       count(*) AS rows, sum(base_micro) AS signed_micro,
+                       abs(sum(base_micro)) AS amount_micro
+                FROM included {cat_where}
+                GROUP BY type, category_id, parent_category, category
+                ORDER BY type, abs(sum(base_micro)) DESC, category, category_id
+            """, params)]
+        elif group_by == "parent-category":
+            cat_clauses = [*clauses, "type IN (1, 2)"]
+            cat_where = f"WHERE {' AND '.join(cat_clauses)}"
+            rows = [dict(r) for r in dst.execute(f"""
+                SELECT type, coalesce(parent_id, category_id) AS category_id,
+                       CASE WHEN parent_id IS NOT NULL THEN coalesce(nullif(parent_category, ''), category) ELSE category END AS category,
+                       count(*) AS rows, sum(base_micro) AS signed_micro,
+                       abs(sum(base_micro)) AS amount_micro
+                FROM included {cat_where}
+                GROUP BY type, coalesce(parent_id, category_id),
+                         CASE WHEN parent_id IS NOT NULL THEN coalesce(nullif(parent_category, ''), category) ELSE category END
+                ORDER BY type, abs(sum(base_micro)) DESC, category, coalesce(parent_id, category_id)
+            """, params)]
+        elif group_by == "account":
+            if window:
+                t_clauses, t_params = window_clause(window, prefix="t.")
+                t_where = f"WHERE {' AND '.join(t_clauses)}"
+                rows = [dict(r) for r in dst.execute(f"""
+                    SELECT a.id AS account_id, a.name AS account, a.currency,
+                           count(*) AS rows,
+                           sum(max(f.delta_micro, 0)) AS in_micro,
+                           sum(min(f.delta_micro, 0)) AS out_micro,
+                           sum(f.delta_micro) AS net_micro
+                    FROM account_flows f
+                    JOIN accounts a ON a.id = f.account_id
+                    JOIN transactions t ON t.id = f.transaction_id
+                    {t_where}
+                    GROUP BY a.id, a.name, a.currency
+                    ORDER BY abs(sum(f.delta_micro)) DESC, a.name, a.id
+                """, t_params)]
+            else:
+                rows = [dict(r) for r in dst.execute("""
+                    SELECT a.id AS account_id, a.name AS account, a.currency,
+                           count(*) AS rows,
+                           sum(max(f.delta_micro, 0)) AS in_micro,
+                           sum(min(f.delta_micro, 0)) AS out_micro,
+                           sum(f.delta_micro) AS net_micro
+                    FROM account_flows f
+                    JOIN accounts a ON a.id = f.account_id
+                    GROUP BY a.id, a.name, a.currency
+                    ORDER BY abs(sum(f.delta_micro)) DESC, a.name, a.id
+                """)]
+        else:
+            rows = [totals]
+
+        if args.format == "jsonl":
+            emit_jsonl(rows)
+            return
+        if args.format == "csv":
+            if group_by in ("month", "day", "year", "total"):
+                money_cols = ("income_micro", "gross_expense_micro", "offset_micro", "expense_micro", "net_micro")
+                if group_by == "total":
+                    emit_csv(
+                        ["笔数", "收入_CNY", "支出原额_CNY", "支出冲减_CNY", "净支出_CNY", "收支结余_CNY", "转账类笔数"],
+                        ([r["rows"], *(yuan(r[c]) for c in money_cols), r["transfer_rows"]] for r in rows),
+                    )
+                else:
+                    label = {"month": "统计月", "day": "日期", "year": "年份"}[group_by]
+                    emit_csv(
+                        [label, "笔数", "收入_CNY", "支出原额_CNY", "支出冲减_CNY", "净支出_CNY", "收支结余_CNY", "转账类笔数"],
+                        ([r[group_by], r["rows"], *(yuan(r[c]) for c in money_cols), r["transfer_rows"]] for r in rows),
+                    )
+            elif group_by == "category":
+                emit_csv(
+                    ["类型", "分类ID", "父分类", "分类", "笔数", "净额_CNY", "金额_CNY"],
+                    ([r["type"], r["category_id"], r["parent_category"], r["category"], r["rows"],
+                      Decimal(r["signed_micro"]) / SCALE, Decimal(r["amount_micro"]) / SCALE] for r in rows),
+                )
+            elif group_by == "parent-category":
+                emit_csv(
+                    ["类型", "分类ID", "父分类", "笔数", "净额_CNY", "金额_CNY"],
+                    ([r["type"], r["category_id"], r["category"], r["rows"],
+                      Decimal(r["signed_micro"]) / SCALE, Decimal(r["amount_micro"]) / SCALE] for r in rows),
+                )
+            else:
+                emit_csv(
+                    ["账户ID", "账户名", "币种", "流水笔数", "流入", "流出", "净变动"],
+                    ([r["account_id"], r["account"], r["currency"], r["rows"],
+                      Decimal(r["in_micro"]) / SCALE, Decimal(r["out_micro"]) / SCALE,
+                      Decimal(r["net_micro"]) / SCALE] for r in rows),
+                )
+            return
+
+        payload = {"currency": "CNY", "scale": SCALE, "group_by": group_by}
+        if window:
+            payload["window"] = public_window(window)
+        if group_by == "month":
+            payload["months"] = rows
+            payload["totals"] = totals
+        elif group_by == "total":
+            payload["totals"] = totals
+        else:
+            payload["rows"] = rows
+            if group_by != "account":
+                payload["totals"] = totals
+        emit_json(payload)
+
+
+def readonly_authorizer(action, arg1, arg2, db_name, trigger_name):
+    allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
+    recursive = getattr(sqlite3, "SQLITE_RECURSIVE", None)
+    if recursive is not None:
+        allowed.add(recursive)
+    return sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY
+
+
+def cmd_query(args):
+    if args.limit is not None:
+        require(args.limit >= 0, "--limit 不能为负数")
+    path = choose(args.source, args.book)
+    meta, _, raw, digest = unpack(path, args.book)
+    with closing(connect_snapshot(raw)) as src:
+        dst = None
+        try:
+            if args.db == "raw":
+                target = src
+            else:
+                require(meta.get("currencyCode") == "CNY",
+                        "分析库仅支持 CNY 本位币，查询原始表请使用 --db raw")
+                dst = sqlite3.connect(":memory:")
+                info = {"book_id": meta["id"], "currency": meta["currencyCode"],
+                        "sha256": digest, "source": path.name, **VERSIONS}
+                build(src, dst, info)
+                dst.execute("PRAGMA trusted_schema=OFF")
+                dst.execute("PRAGMA query_only=ON")
+                target = dst
+
+            target.set_authorizer(readonly_authorizer)
+            try:
+                cur = target.execute(args.sql)
+            except sqlite3.OperationalError as exc:
+                msg = str(exc)
+                if args.db == "analysis" and "no such table" in msg and any(t in args.sql for t in RAW_TABLES):
+                    raise ValueError(f"{msg}（原始备份表请加 --db raw）") from exc
+                raise
+            require(cur.description is not None, "query 仅支持返回结果集的只读 SELECT 查询")
+            cols = [desc[0] for desc in cur.description]
+            raw_rows = cur.fetchmany(args.limit) if args.limit is not None else cur.fetchall()
+            safe_rows = [[json_safe(v) for v in row] for row in raw_rows]
+        finally:
+            if dst is not None:
+                dst.close()
+
+    if args.format == "csv":
+        emit_csv(cols, safe_rows)
+        return
+    dict_rows = [dict(zip(cols, row)) for row in safe_rows]
+    if args.format == "jsonl":
+        emit_jsonl(dict_rows)
+        return
+    emit_json({"db": args.db, "columns": cols, "count": len(dict_rows), "rows": dict_rows})
+
+
+def cmd_export(args):
+    path, meta, _, raw, digest, dst, stats = build_analysis(args.source, args.book)
+    with closing(dst):
+        export_snapshot(
+            path, meta, raw, digest, dst, stats, args.out.resolve(),
+            details=args.details, raw_flag=args.raw, force=args.force,
+        )
+    emit_json({
+        "source": path.name,
+        "sha256": digest,
+        "versions": VERSIONS,
+        "currency": meta["currencyCode"],
+        **stats,
+    })
+
+
+def add_date_args(parser):
+    parser.add_argument("--day", "--date", dest="day", metavar="YYYY-MM-DD", help="按指定记账日筛选")
+    parser.add_argument("--from", dest="from_date", metavar="DATE", help="起始日期（YYYY-MM-DD / YYYY-MM / YYYY）")
+    parser.add_argument("--to", dest="to_date", metavar="DATE", help="结束日期（YYYY-MM-DD / YYYY-MM / YYYY）")
+    parser.add_argument("--month", metavar="YYYY-MM", help="按指定月份筛选")
+    parser.add_argument("--year", metavar="YYYY", help="按指定年份筛选")
+    parser.add_argument("--last", metavar="DURATION", help="最近一段时间（如 7d、2w、3m、1y）")
+    parser.add_argument("--period", choices=PERIODS, help="常用日历时段（如 last-week、this-month、last-year）")
+    parser.add_argument("--as-of", dest="as_of", metavar="DATE|latest", help="配合 --last/--period 的基准日（默认今天，可填 latest）")
+    parser.add_argument("--date-field", choices=("day", "stat-month"), default="day",
+                        help="筛选字段：记账日 day（默认）或统计月 stat-month")
+
+
+def default_out_dir():
+    return Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "BoheAB"
+
+
+def build_subcommand_parser():
+    parser = argparse.ArgumentParser(
+        prog="bohe-ab",
+        description="只读解析薄荷记账 .ab，支持按日期/时段筛选与 SQLite/JSON/CSV 导出",
+        epilog="兼容旧版用法：bohe-ab <backup.ab> [--check | --summary | --jsonl | --extract FILE | --out DIR]",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_info = sub.add_parser("info", help="查看备份元数据、版本与日期范围（任意本位币）")
+    p_info.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_info.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_info.set_defaults(handler=cmd_info)
+
+    p_verify = sub.add_parser("verify", help="内存中完整解码、校验与对账")
+    p_verify.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_verify.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_verify.set_defaults(handler=cmd_verify)
+
+    p_extract = sub.add_parser("extract", help="校验后单独导出完整原始 SQLite（拒绝覆盖）")
+    p_extract.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_extract.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_extract.add_argument("-o", "--output", type=Path, required=True, metavar="FILE", help="输出 SQLite 文件路径")
+    p_extract.set_defaults(handler=cmd_extract)
+
+    p_latest = sub.add_parser("latest", help="定位并校验目录中指定账本的最新备份")
+    p_latest.add_argument("source", type=Path, help="备份目录（或单个 .ab 文件）")
+    p_latest.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_latest.add_argument("--format", choices=("json", "text"), default="json", help="输出格式（默认 json）")
+    p_latest.set_defaults(handler=cmd_latest)
+
+    p_tx = sub.add_parser("transactions", help="读取交易明细，支持按日期、时段、分类和账户筛选")
+    p_tx.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_tx.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    add_date_args(p_tx)
+    p_tx.add_argument("--type", dest="tx_type", help="交易类型：expense/income/transfer 或 1/2/3")
+    p_tx.add_argument("--category", help="按分类名、父分类名或分类 ID 筛选")
+    p_tx.add_argument("--account", help="按账户名或账户 ID 筛选（含转出/转入账户）")
+    p_tx.add_argument("--included-only", action="store_true", help="仅包含 recorded=1 且 hidden=0 的记录")
+    p_tx.add_argument("--limit", type=int, help="最多返回条数")
+    p_tx.add_argument("--desc", action="store_true", help="按日期倒序排列")
+    p_tx.add_argument("--format", choices=("jsonl", "json", "csv"), default="jsonl", help="输出格式（默认 jsonl）")
+    p_tx.set_defaults(handler=cmd_transactions)
+
+    p_acc = sub.add_parser("accounts", help="读取账户列表与余额")
+    p_acc.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_acc.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_acc.add_argument("--active-only", action="store_true", help="过滤隐藏账户（hidden=0）")
+    p_acc.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
+    p_acc.set_defaults(handler=cmd_accounts)
+
+    p_cat = sub.add_parser("categories", help="读取分类树与统计")
+    p_cat.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_cat.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_cat.add_argument("--type", dest="tx_type", help="分类类型：expense/income/transfer 或 1/2/3")
+    p_cat.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
+    p_cat.set_defaults(handler=cmd_categories)
+
+    p_sum = sub.add_parser("summary", help="按月/日/年/分类/账户汇总收支，支持日期与时段筛选")
+    p_sum.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_sum.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    add_date_args(p_sum)
+    p_sum.add_argument("--group-by", choices=("month", "day", "year", "category", "parent-category", "account", "total"),
+                       default="month", help="汇总维度（默认 month）")
+    p_sum.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
+    p_sum.set_defaults(handler=cmd_summary)
+
+    p_query = sub.add_parser("query", help="在内存中执行只读 SQL 查询")
+    p_query.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_query.add_argument("sql", help="只读 SELECT SQL 语句")
+    p_query.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_query.add_argument("--db", choices=("analysis", "raw"), default="analysis",
+                         help="查询目标：analysis（默认，不含备注等敏感字段）或 raw（原库）")
+    p_query.add_argument("--limit", type=int, help="最多返回行数")
+    p_query.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
+    p_query.set_defaults(handler=cmd_query)
+
+    p_exp = sub.add_parser("export", help="幂等导出 SQLite 分析库与 CSV（按 SHA-256 跳过未变更快照）")
+    p_exp.add_argument("source", type=Path, help=".ab 文件，或备份目录")
+    p_exp.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
+    p_exp.add_argument("--out", type=Path, default=default_out_dir(), help="输出根目录，下设账本 ID 子目录")
+    p_exp.add_argument("--details", action="store_true", help="额外写出交易明细 CSV")
+    p_exp.add_argument("--raw", action="store_true", help="额外保存含敏感字段的完整原始 SQLite")
+    p_exp.add_argument("--force", action="store_true", help="忽略 SHA-256 一致性检查，强制重写输出文件")
+    p_exp.set_defaults(handler=cmd_export)
+
+    return parser
+
+
+def build_legacy_parser():
     parser = argparse.ArgumentParser(prog="bohe-ab", description="只读解析薄荷记账 .ab，生成已核对的 SQLite 分析库与月报")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     parser.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
-    default = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "BoheAB"
-    parser.add_argument("--out", type=Path, default=default, help="输出根目录，下设账本 ID 子目录")
+    parser.add_argument("--out", type=Path, default=default_out_dir(), help="输出根目录，下设账本 ID 子目录")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="仅在内存中解析和核对")
     mode.add_argument("--summary", dest="stream", action="store_const", const="summary", help="输出月报 JSON")
@@ -326,12 +1076,35 @@ def main():
     mode.add_argument("--extract", type=Path, metavar="FILE", help="仅导出完整原库，拒绝覆盖已有文件")
     parser.add_argument("--details", action="store_true", help="额外写出交易明细 CSV")
     parser.add_argument("--raw", action="store_true", help="额外保存含敏感字段的完整原始 SQLite")
-    args = parser.parse_args()
+    parser.add_argument("--force", action="store_true", help="忽略 SHA-256 一致性检查，强制重写输出文件")
+    add_date_args(parser)
+    return parser
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if not all(hasattr(sqlite3.Connection, name) for name in ("deserialize", "serialize")):
+        sys.stderr.write("需要支持 SQLite serialize/deserialize 的 Python 3.11+\n")
+        raise SystemExit(2)
+
+    if not args_list or args_list[0] in SUBCOMMANDS or args_list[0] in ("-h", "--help", "--version"):
+        parser = build_subcommand_parser()
+        args = parser.parse_args(args_list)
+        try:
+            args.handler(args)
+        except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+            parser.exit(1, f"解析或写入失败，{exc}\n")
+        return
+
+    parser = build_legacy_parser()
+    args = parser.parse_args(args_list)
     args.out = args.out.resolve()
     if (args.check or args.stream or args.extract) and (args.details or args.raw):
         parser.error("--raw 和 --details 仅适用于默认报表导出模式")
-    if not all(hasattr(sqlite3.Connection, name) for name in ("deserialize", "serialize")):
-        parser.error("需要支持 SQLite serialize/deserialize 的 Python 3.11+")
     try:
         run(args)
     except (OSError, ValueError, KeyError, sqlite3.Error, zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
