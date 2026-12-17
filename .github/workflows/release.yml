@@ -50,7 +50,8 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/builder"
           source "$RUNNER_TEMP/builder/bin/activate"
-          echo 'uv==0.13.17 --hash=sha256:e7e1c02b0855c86a7c13c35eaf41392b81d94de407e325d34a3e1ab733edfc32' | python -m pip install --require-hashes --only-binary=:all: -r -
+          echo 'uv==0.13.17 --hash=sha256:e7e1c02b0855c86a7c13c35eaf41392b81d94de407e325d34a3e1ab733edfc32' > "$RUNNER_TEMP/uv.txt"
+          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/uv.txt"
           uv build --no-sources
           cd dist
           sha256sum *.whl *.tar.gz > SHA256SUMS
