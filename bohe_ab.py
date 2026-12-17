@@ -104,8 +104,8 @@ def unpack(path, book=None):
         meta = json.loads(read("account_book.json"))
         require(isinstance(meta, dict) and isinstance(config, dict), "元数据格式异常")
         require(all(config.get(k) == v for k, v in VERSIONS.items()), "备份版本变化，请先核查格式")
-        require(isinstance(meta["id"], str) and re.fullmatch(r"[0-9a-f]{32}", meta["id"]), "账本 ID 格式异常")
-        require(not book or meta["id"].startswith(book.lower()), "账本 ID 与所选前缀不符")
+        require(isinstance(meta["id"], str) and re.fullmatch(r"[0-9a-f]{32}", meta["id"], re.I), "账本 ID 格式异常")
+        require(not book or meta["id"].lower().startswith(book.lower()), "账本 ID 与所选前缀不符")
         raw = read(DB_PATH, 512 * 1024**2)
         require(raw.startswith(b"SQLite format 3\0"), "数据库文件头不匹配")
     return meta, config, raw, digest
@@ -119,6 +119,13 @@ def micro(value):
     return int(integer)
 
 
+def micro_round(value):
+    """Round FX-converted base balances to the nearest integer millionth."""
+    scaled = Decimal(str(value)) * SCALE
+    require(scaled.is_finite(), "出现非有限数值的账户本位币余额")
+    return int(scaled.to_integral_value(rounding=ROUND_HALF_UP))
+
+
 def connect_snapshot(raw):
     src = sqlite3.connect(":memory:")
     try:
@@ -128,6 +135,7 @@ def connect_snapshot(raw):
         require(src.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "数据库完整性检查失败")
         require(src.execute("PRAGMA user_version").fetchone()[0] == 52, "数据库版本不匹配")
         src.create_function("micro", 1, micro)
+        src.create_function("micro_round", 1, micro_round)
         return src
     except BaseException:
         src.close()
@@ -142,7 +150,8 @@ CREATE TABLE categories(
 CREATE TABLE accounts(
   id TEXT PRIMARY KEY, name TEXT, currency TEXT, hidden INTEGER, kind INTEGER,
   opening_micro INTEGER, balance_micro INTEGER, base_balance_micro INTEGER,
-  expected_count INTEGER, expected_in_micro INTEGER, expected_out_micro INTEGER);
+  expected_count INTEGER, expected_in_micro INTEGER, expected_out_micro INTEGER,
+  balance_time INTEGER);
 CREATE TABLE transactions(
   id TEXT PRIMARY KEY NOT NULL, posted_at INTEGER, day TEXT NOT NULL, stat_month TEXT NOT NULL,
   type INTEGER NOT NULL CHECK(type IN (1,2,3)), subtype INTEGER,
@@ -183,9 +192,13 @@ CREATE VIEW category_monthly AS
   FROM included WHERE type IN (1,2)
   GROUP BY stat_month,type,category_id,parent_category,category;
 CREATE VIEW account_check AS
-  WITH f AS (SELECT account_id, count(*) AS n, sum(delta_micro) AS delta,
-             sum(max(delta_micro,0)) AS incoming, sum(min(delta_micro,0)) AS outgoing
-             FROM account_flows GROUP BY account_id)
+  WITH f AS (SELECT af.account_id, count(*) AS n,
+             sum(CASE WHEN coalesce(t.posted_at,0)>=coalesce(a2.balance_time,0) THEN af.delta_micro ELSE 0 END) AS delta,
+             sum(max(af.delta_micro,0)) AS incoming, sum(min(af.delta_micro,0)) AS outgoing
+             FROM account_flows af
+             JOIN transactions t ON t.id=af.transaction_id
+             JOIN accounts a2 ON a2.id=af.account_id
+             GROUP BY af.account_id)
   SELECT a.id, expected_count-coalesce(n,0) AS count_diff,
          balance_micro-opening_micro-coalesce(delta,0) AS balance_diff,
          expected_in_micro-coalesce(incoming,0) AS in_diff,
@@ -203,7 +216,7 @@ QUERIES = {
     "categories": """SELECT id,CASE WHEN parentId>0 THEN parentId END,name,type,
                      nTransactionCount,micro(nTotalAmount) FROM Category""",
     "accounts": """SELECT id,name,currencyCode,isHidden,kind,micro(balance),micro(nRealBalance),
-                 micro(nBaseRealBalance),nNumTransactions,micro(nFlowin),micro(nFlowout) FROM Account""",
+                 micro_round(nBaseRealBalance),nNumTransactions,micro(nFlowin),micro(nFlowout),balanceTime FROM Account""",
     "transactions": """SELECT id,datePosted,printf('%04d-%02d-%02d',nYear,nMonth+1,nDay),
           printf('%04d-%02d',nStatYear,nStatMonth+1),type,subtype,
           categoryId,nCategoryName,CASE WHEN nParentCategoryId>0 THEN nParentCategoryId END,

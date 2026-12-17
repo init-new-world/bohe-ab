@@ -33,8 +33,10 @@ def fixture(path, *, journal=b"", version=52, wrong_balance=False):
           CREATE TABLE Category(id,parentId,name,type,nTransactionCount,nTotalAmount);
           INSERT INTO Category VALUES (1,-1,'Books',1,2,-8),(2,-1,'Wages',2,1,25),(3,-1,'Move',3,1,3);
           CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
-            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout);
-          INSERT INTO Account VALUES (10,'A','CNY',0,0,0,14,14,4,27,-13),(11,'B','CNY',0,0,0,3,3,1,3,0);
+            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime DEFAULT 0);
+          INSERT INTO Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
+            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout)
+            VALUES (10,'A','CNY',0,0,0,14,14,4,27,-13),(11,'B','CNY',0,0,0,3,3,1,3,0);
           CREATE TABLE TransactionLink(id,transactionId,linkId,type,nAmount);
           INSERT INTO TransactionLink VALUES (1,9007199254740993,2,2,2);
           CREATE TABLE UserTransaction(
@@ -127,8 +129,9 @@ def rich_fixture(path, *, currency="CNY", book_id="0123456789abcdef" * 2, extra_
             (3,-1,'Salary',2,2,{150 + extra_amount}),
             (4,-1,'Transfer',3,1,15);
           CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
-            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout);
-          INSERT INTO Account VALUES
+            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime DEFAULT 0);
+          INSERT INTO Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
+            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout) VALUES
             (10,'Cash',{currency!r},0,0,0,37,37,8,103,-66),
             (11,'Bank',{currency!r},0,0,0,{65 + extra_amount},{65 + extra_amount},2,{65 + extra_amount},0),
             (12,'OldWallet',{currency!r},1,0,0,0,0,0,0,0);
@@ -546,3 +549,59 @@ class SubcommandAndDateTests(unittest.TestCase):
             same = json.loads(buf.getvalue())
             self.assertEqual(same["status"], "up_to_date")
             mrun.assert_not_called()
+
+    def test_ios_uppercase_id_fx_balance_and_balance_time(self):
+        # Covers three real-world backup patterns:
+        # 1. Uppercase 32-hex book ID (e.g. created on iOS) with case-insensitive --book matching
+        # 2. FX-converted Account.nBaseRealBalance with >6 decimal places
+        # 3. Calibrated Account.balanceTime anchored after earlier historical transactions
+        upper_id = "ABCDEF0123456789ABCDEF0123456789"
+        ab_path = self.tmp / f"book-202603201200-{upper_id[:10]}.ab"
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+              PRAGMA user_version=52;
+              CREATE TABLE Category(id,parentId,name,type,nTransactionCount,nTotalAmount);
+              INSERT INTO Category VALUES (1,-1,'Food',1,2,-30),(2,-1,'Salary',2,1,100);
+              CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
+                nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime);
+              -- Account 10 calibrated at t=1770000000 to balance=500; tx 1 (t=1760000000, -10) is pre-calibration,
+              -- tx 2 (t=1771000000, +100) and tx 3 (t=1772000000, -20) are post-calibration -> nRealBalance = 500 + 80 = 580.
+              -- Flow stats (count=3, flowin=100, flowout=-30) still span all transactions.
+              -- Account 11 is an FX account whose nBaseRealBalance has >6 decimal digits.
+              INSERT INTO Account VALUES
+                (10,'Calibrated','CNY',0,0,500,580,580,3,100,-30,1770000000),
+                (11,'FXWallet','USD',0,0,10,10,72.34567835,0,0,0,0);
+              CREATE TABLE TransactionLink(id,transactionId,linkId,type,nAmount);
+              CREATE TABLE UserTransaction(
+                id,datePosted,nYear,nMonth,nDay,nStatYear,nStatMonth,type,subtype,categoryId,nCategoryName,
+                nParentCategoryId,nParentCategoryName,nProjectName,nMerchant,currencyCode,
+                baseCurrencyCode,amount,baseRate,nBaseAmount,
+                accountId,nAccountName,nAccountAmount,outAccountId,nOutAccountName,nOutAmount,
+                inAccountId,nInAccountName,nInAmount,nIsHidden,recorded,
+                notIncludedInBudget,note);
+              INSERT INTO UserTransaction VALUES
+                (1,1760000000,2025,9,9,2025,9,1,0,1,'Food',-1,'','','','CNY','CNY',-10,1,-10,10,'Calibrated',-10,-1,'',0,-1,'',0,0,1,0,''),
+                (2,1771000000,2026,1,13,2026,1,2,0,2,'Salary',-1,'','','','CNY','CNY',100,1,100,10,'Calibrated',100,-1,'',0,-1,'',0,0,1,0,''),
+                (3,1772000000,2026,1,25,2026,1,1,0,1,'Food',-1,'','','','CNY','CNY',-20,1,-20,10,'Calibrated',-20,-1,'',0,-1,'',0,0,1,0,'');
+            """)
+            raw = db.serialize()
+        meta = {"id": upper_id, "currencyCode": "CNY"}
+        with zipfile.ZipFile(ab_path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("/demo/config.json", encode(json.dumps(bohe_ab.VERSIONS).encode()))
+            z.writestr("/demo/account_book.json", encode(json.dumps(meta).encode()))
+            z.writestr("/demo/" + bohe_ab.DB_PATH, encode(raw))
+
+        info = json.loads(self.cli("info", ab_path))
+        self.assertEqual(info["book_id"], upper_id)
+
+        verified = json.loads(self.cli("verify", ab_path))
+        self.assertEqual(verified["transactions"], 3)
+        self.assertEqual(verified["accounts"], 2)
+
+        # Case-insensitive --book prefix works for both directory and file mode
+        latest = json.loads(self.cli("latest", self.tmp, "--book", upper_id[:10].lower()))
+        self.assertEqual(latest["book_id"], upper_id)
+
+        accts = json.loads(self.cli("accounts", ab_path, "--format", "json"))["accounts"]
+        fx = next(a for a in accts if a["name"] == "FXWallet")
+        self.assertEqual(fx["base_balance_micro"], 72_345_678)

@@ -21,8 +21,10 @@ class ReaderTests(unittest.TestCase):
 
     def test_precision_and_csv(self):
         self.assertEqual(bohe.micro(-0.01234500000001), -12345)
+        self.assertEqual(bohe.micro_round(12.3456786), 12345679)
         self.assertEqual(bohe.yuan(-5000), "-0.01")
         self.assertRaises(ValueError, bohe.micro, 0.0000005)
+        self.assertRaises(ValueError, bohe.micro_round, float("nan"))
         row = bohe.csv_text(["x","y"], [["=1+1",-2]]).decode("utf-8-sig")
         self.assertEqual(list(csv.reader(io.StringIO(row)))[1], ["'=1+1","-2"])
 
