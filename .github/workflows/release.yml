@@ -39,12 +39,72 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: refs/tags/${{ steps.tag.outputs.release_tag }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Check version and run offline tests
         run: |
           version=$(python3 -c 'import bohe_ab; print(bohe_ab.__version__)')
           test "v$version" = "$RELEASE_TAG"
           python3 -m unittest -v
+      - name: Extract release notes
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-notes"
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          tag = os.environ["RELEASE_TAG"]
+          server = os.environ["GITHUB_SERVER_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          tags = subprocess.check_output(
+              ["git", "tag", "--merged", "HEAD", "--list", "v*", "--sort=-v:refname"],
+              text=True,
+          ).splitlines()
+          prev_tag = next((t for t in tags if t != tag), "")
+
+          body = ""
+          changelog = pathlib.Path("CHANGELOG.md")
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^##\s+(?:\[{re.escape(tag)}\]|{re.escape(tag)})(?:\s+-\s+.*)?\s*$",
+                  re.MULTILINE,
+              )
+              match = pattern.search(text)
+              if match:
+                  rest = text[match.end():]
+                  next_heading = re.search(r"^##\s+", rest, re.MULTILINE)
+                  section = rest[:next_heading.start()] if next_heading else rest
+                  body = section.strip()
+
+          if not body:
+              rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+              body = subprocess.check_output(
+                  ["git", "log", rev_range, "--no-merges", "--format=- %s (%h)"],
+                  text=True,
+              ).strip()
+              if not body:
+                  body = subprocess.check_output(
+                      ["git", "log", rev_range, "--first-parent", "--format=- %s (%h)"],
+                      text=True,
+                  ).strip()
+
+          if not body:
+              print(f"Error: empty release notes for {tag}", file=sys.stderr)
+              sys.exit(1)
+
+          if prev_tag:
+              compare_url = f"{server}/{repo}/compare/{prev_tag}...{tag}"
+              if compare_url not in body:
+                  body += f"\n\n**完整变更对比**：{compare_url}"
+
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-notes" / "changes.md"
+          out.write_text(body + "\n", encoding="utf-8")
+          PY
       - name: Build distributions and test the installed command
         run: |
           python3 -m venv "$RUNNER_TEMP/builder"
@@ -64,6 +124,12 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+      - name: Upload release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes/changes.md
+          if-no-files-found: error
 
   github-release:
     needs: build
@@ -77,6 +143,11 @@ jobs:
         with:
           name: dist
           path: dist
+      - name: Download release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes
       - name: Verify checksums
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
@@ -92,7 +163,14 @@ jobs:
           wheel=$(basename dist/*.whl)
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$wheel"
           git_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          {
+            echo "### 更新内容"
+            echo ""
+            cat "$RUNNER_TEMP/release-notes/changes.md"
+            echo ""
+            echo "---"
+            echo ""
+            cat <<EOF
           薄荷记账 Android 版 .ab 备份离线解析器。支持格式 2 / 3 / 52，报表使用人民币本位币。Python 3.11+，无第三方运行依赖。
 
           ### 用 uv 安装
@@ -109,6 +187,7 @@ jobs:
 
           SHA256SUMS 包含 wheel 和 Python 源码包的 SHA-256 校验值。
           EOF
+          } > "$RUNNER_TEMP/notes.md"
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "bohe-ab $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md" \
             dist/*.whl dist/*.tar.gz dist/SHA256SUMS
