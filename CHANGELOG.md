@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.4] - 2026-12-17
+
+#### Fixed
+- 映射原始表 `Account.visibility` 字段至分析库 `accounts.visibility`；修复 `bohe accounts` 默认与 `--active-only` 漏过滤 `visibility != 0`（薄荷 App 已删除/归档账户）导致已删账户被误算入活跃资产的问题（`accounts` 原表继续保留全量账户以确保历史交易对账不中断）。
+
+#### Added
+- 分析库新增 `active_accounts` 视图（`coalesce(hidden, 0) = 0 AND coalesce(visibility, 0) = 0`），`bohe verify` / `export` 统计新增 `active_accounts` 计数。
+- `bohe accounts` 新增 `--all` 参数（与 `--active-only` 互斥），用于查看含已删除/归档在内的全量账户。
+
+#### Tests & Docs
+- 新增已删除/归档账户与历史流水对账端到端回归测试，并同步更新 `bohe help --json` / `--all` 与 `README.md` 账户状态口径说明。
+
 ## [v0.2.3] - 2026-12-17
 
 #### Fixed / 兼容修复

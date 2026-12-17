@@ -6,10 +6,10 @@ Offline Python CLI for Bohe bookkeeping backups. No runtime dependencies or netw
 
 ## 快速开始
 
-从 [GitHub Release](https://github.com/init-new-world/bohe-ab/releases/tag/v0.2.3) 安装预构建的 wheel，或直接从 GitHub 仓库通过 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装（同时提供 `bohe-ab` 与 `bohe` 命令）。无需手动配置虚拟环境。
+从 [GitHub Release](https://github.com/init-new-world/bohe-ab/releases/tag/v0.2.4) 安装预构建的 wheel，或直接从 GitHub 仓库通过 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装（同时提供 `bohe-ab` 与 `bohe` 命令）。无需手动配置虚拟环境。
 
 ```sh
-uv tool install https://github.com/init-new-world/bohe-ab/releases/download/v0.2.3/bohe_ab-0.2.3-py3-none-any.whl
+uv tool install https://github.com/init-new-world/bohe-ab/releases/download/v0.2.4/bohe_ab-0.2.4-py3-none-any.whl
 # 或直接从 Git 仓库安装最新提交（需要 Git）
 uv tool install git+https://github.com/init-new-world/bohe-ab.git
 
@@ -21,7 +21,7 @@ bohe summary "backup.ab" --last 3m
 也可以用 `uvx` 临时运行，适合脚本和 Agent。
 
 ```sh
-uvx --from https://github.com/init-new-world/bohe-ab/releases/download/v0.2.3/bohe_ab-0.2.3-py3-none-any.whl bohe "backup.ab" --summary
+uvx --from https://github.com/init-new-world/bohe-ab/releases/download/v0.2.4/bohe_ab-0.2.4-py3-none-any.whl bohe "backup.ab" --summary
 # 或直接从 Git 仓库临时运行
 uvx --from git+https://github.com/init-new-world/bohe-ab.git bohe summary "backup.ab" --last 3m
 ```
@@ -56,7 +56,7 @@ bohe-ab "backup.ab" --out ./output --details
 | `bohe verify backup.ab` | 内存中完整解码、完整性校验与账户/分类对账 |
 | `bohe extract backup.ab -o book.sqlite` | 校验版本和 SQLite 完整性后单独导出原库，拒绝覆盖已有文件 |
 | `bohe transactions backup.ab --format jsonl` | 读取交易明细（默认 `jsonl`，可选 `json` / `csv`，省略备注与坐标） |
-| `bohe accounts backup.ab --format json` | 读取账户列表与余额（支持 `--active-only`，可选 `json` / `jsonl` / `csv`） |
+| `bohe accounts backup.ab --format json` | 读取账户列表与余额（默认排除已删除/归档账户；支持 `--active-only` / `--all`，可选 `json` / `jsonl` / `csv`） |
 | `bohe categories backup.ab --format json` | 读取分类树与统计（支持 `--type`，可选 `json` / `jsonl` / `csv`） |
 | `bohe summary backup.ab --group-by month` | 汇总收支，支持 `month`/`day`/`year`/`category`/`parent-category`/`account`/`total` |
 | `bohe query backup.ab "SELECT ..."` | 在内存中执行只读 SQL（默认查询脱敏分析库，`--db raw` 查询原库） |
@@ -129,8 +129,8 @@ for item in report["months"]:
 - 原表 UserTransaction 按 type 区分支出（1）、收入（2）和转账类（3）。月报统计 recorded=1 且 nIsHidden=0 的记录。支出正数作为发生月冲减，收入沿用源分类。转账类仅计笔数。收支结余与资产变化是不同指标。
 - 使用历史本位金额 nBaseAmount。所有 `_micro` 列为对应币种的百万分之一。月报 CSV 汇总后四舍五入到分。原币浮点金额和汇率保留在交易表中；`Account.nBaseRealBalance`（外币账户本位币折算余额）四舍五入到微元，其余交易与原币余额保持严格六位小数校验。
 - 记账日期使用 nYear、nMonth+1、nDay，统计月使用 nStatYear、nStatMonth+1。月份从 0 开始。无记录月份不补零。datePosted 是 Unix 秒，UTC+8 日期差异仅作提示。
-- 按账户原币核对流水笔数、流入、流出和余额；已手动校准余额的账户（`balanceTime > 0`）以 `balance` 为锚点核对 `datePosted >= balanceTime` 的流水变动，笔数/流入/流出仍统计全量流水。按分类核对笔数与金额，父分类包含子项。找不到账户的零变动引用保留在 unresolved_accounts。无法解释的非零变动或缓存不一致会中止报表生成。这时可用 `--extract` 单独检查原库。
-- analysis.sqlite 提供 transactions、accounts、categories、links 表和 monthly、category_monthly、account_flows、account_check、category_check 等视图。关联表可能有一对多记录，直接连接再求和会重复计入。
+- 按账户原币核对流水笔数、流入、流出和余额；已手动校准余额的账户（`balanceTime > 0`）以 `balance` 为锚点核对 `datePosted >= balanceTime` 的流水变动，笔数/流入/流出仍统计全量流水。`accounts.visibility` 中 `0` 为正常、非零（如 `1`）为已删除/归档；分析库 `accounts` 表继续保留全量账户以支撑历史流水对账，`bohe accounts` 默认排除已删除/归档账户（`--active-only` 仅显示活跃账户、`--all` 返回全量）。按分类核对笔数与金额，父分类包含子项。找不到账户的零变动引用保留在 unresolved_accounts。无法解释的非零变动或缓存不一致会中止报表生成。这时可用 `--extract` 单独检查原库。
+- analysis.sqlite 提供 transactions、accounts、categories、links 表和 included、active_accounts、monthly、category_monthly、account_flows、account_check、category_check 等视图。关联表可能有一对多记录，直接连接再求和会重复计入。
 
 ```sql
 SELECT month, income_micro / 1e6 AS income, expense_micro / 1e6 AS expense,

@@ -33,7 +33,7 @@ def fixture(path, *, journal=b"", version=52, wrong_balance=False):
           CREATE TABLE Category(id,parentId,name,type,nTransactionCount,nTotalAmount);
           INSERT INTO Category VALUES (1,-1,'Books',1,2,-8),(2,-1,'Wages',2,1,25),(3,-1,'Move',3,1,3);
           CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
-            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime DEFAULT 0);
+            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime DEFAULT 0,visibility DEFAULT 0);
           INSERT INTO Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
             nBaseRealBalance,nNumTransactions,nFlowin,nFlowout)
             VALUES (10,'A','CNY',0,0,0,14,14,4,27,-13),(11,'B','CNY',0,0,0,3,3,1,3,0);
@@ -129,7 +129,7 @@ def rich_fixture(path, *, currency="CNY", book_id="0123456789abcdef" * 2, extra_
             (3,-1,'Salary',2,2,{150 + extra_amount}),
             (4,-1,'Transfer',3,1,15);
           CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
-            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime DEFAULT 0);
+            nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime DEFAULT 0,visibility DEFAULT 0);
           INSERT INTO Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
             nBaseRealBalance,nNumTransactions,nFlowin,nFlowout) VALUES
             (10,'Cash',{currency!r},0,0,0,37,37,8,103,-66),
@@ -563,14 +563,15 @@ class SubcommandAndDateTests(unittest.TestCase):
               CREATE TABLE Category(id,parentId,name,type,nTransactionCount,nTotalAmount);
               INSERT INTO Category VALUES (1,-1,'Food',1,3,-35),(2,-1,'Salary',2,2,105);
               CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
-                nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime);
+                nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime,visibility DEFAULT 0);
               -- Account 10 calibrated at t=1770000000 to balance=500; tx 1 (t=1760000000, -10) is pre-calibration,
               -- tx 4 (t=1770000000, +5) is at the exact balanceTime boundary (>=), and
               -- tx 2 (t=1771000000, +100) and tx 3 (t=1772000000, -20) are post-calibration -> nRealBalance = 500 + 85 = 585.
               -- Flow stats (count=4, flowin=105, flowout=-30) still span all transactions.
               -- Account 11 is an FX account whose nBaseRealBalance has >6 decimal digits.
               -- Account 12 has balanceTime=NULL and a pre-1970 transaction (tx 5, t=-86400) which must still reconcile.
-              INSERT INTO Account VALUES
+              INSERT INTO Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
+                nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime) VALUES
                 (10,'Calibrated','CNY',0,0,500,585,585,4,105,-30,1770000000),
                 (11,'FXWallet','USD',0,0,10,10,72.34567835,0,0,0,0),
                 (12,'Legacy','CNY',0,0,0,-5,-5,1,0,-5,NULL);
@@ -615,3 +616,80 @@ class SubcommandAndDateTests(unittest.TestCase):
         self.assertEqual(fx["base_balance_micro"], 72_345_678)
         cal = next(a for a in accts if a["name"] == "Calibrated")
         self.assertEqual(cal["balance_time"], 1770000000)
+
+    def test_deleted_archived_account_visibility(self):
+        ab_path = self.tmp / "deleted-accounts.ab"
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+              PRAGMA user_version=52;
+              CREATE TABLE Category(id,parentId,name,type,nTransactionCount,nTotalAmount);
+              INSERT INTO Category VALUES (1,-1,'Food',1,1,-30),(2,-1,'Salary',2,1,100);
+              CREATE TABLE Account(id,name,currencyCode,isHidden,kind,balance,nRealBalance,
+                nBaseRealBalance,nNumTransactions,nFlowin,nFlowout,balanceTime,visibility);
+              -- 10: active (hidden=0, visibility=0)
+              -- 11: hidden but not deleted (hidden=1, visibility=0)
+              -- 12: deleted/archived in Bohe app (hidden=0, visibility=1) with historical transaction
+              -- 13: hidden AND deleted/archived (hidden=1, visibility=1)
+              -- 14: legacy row with visibility=NULL
+              INSERT INTO Account VALUES
+                (10,'Cash','CNY',0,0,0,100,100,1,100,0,0,0),
+                (11,'Reserve','CNY',1,0,50,50,50,0,0,0,0,0),
+                (12,'ClosedCredit','CNY',0,0,50,20,20,1,0,-30,0,1),
+                (13,'ArchivedHidden','CNY',1,0,0,0,0,0,0,0,0,1),
+                (14,'NullVis','CNY',0,0,10,10,10,0,0,0,0,NULL);
+              CREATE TABLE TransactionLink(id,transactionId,linkId,type,nAmount);
+              CREATE TABLE UserTransaction(
+                id,datePosted,nYear,nMonth,nDay,nStatYear,nStatMonth,type,subtype,categoryId,nCategoryName,
+                nParentCategoryId,nParentCategoryName,nProjectName,nMerchant,currencyCode,
+                baseCurrencyCode,amount,baseRate,nBaseAmount,
+                accountId,nAccountName,nAccountAmount,outAccountId,nOutAccountName,nOutAmount,
+                inAccountId,nInAccountName,nInAmount,nIsHidden,recorded,
+                notIncludedInBudget,note);
+              INSERT INTO UserTransaction VALUES
+                (1,1735689600,2025,0,1,2025,0,2,0,2,'Salary',-1,'','','','CNY','CNY',100,1,100,10,'Cash',100,-1,'',0,-1,'',0,0,1,0,''),
+                (2,1735776000,2025,0,2,2025,0,1,0,1,'Food',-1,'','','','CNY','CNY',-30,1,-30,12,'ClosedCredit',-30,-1,'',0,-1,'',0,0,1,0,'');
+            """)
+            raw = db.serialize()
+        meta = {"id": "0123456789abcdef" * 2, "currencyCode": "CNY"}
+        with zipfile.ZipFile(ab_path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("/demo/config.json", encode(json.dumps(bohe_ab.VERSIONS).encode()))
+            z.writestr("/demo/account_book.json", encode(json.dumps(meta).encode()))
+            z.writestr("/demo/" + bohe_ab.DB_PATH, encode(raw))
+
+        verified = json.loads(self.cli("verify", ab_path))
+        self.assertEqual(verified["accounts"], 5)
+        self.assertEqual(verified["active_accounts"], 2)
+        self.assertEqual(verified["unresolved_accounts"], 0)
+
+        default_acc = json.loads(self.cli("accounts", ab_path))
+        self.assertEqual(default_acc["count"], 3)
+        self.assertEqual([a["name"] for a in default_acc["accounts"]], ["Cash", "NullVis", "Reserve"])
+
+        active_acc = json.loads(self.cli("accounts", ab_path, "--active-only"))
+        self.assertEqual(active_acc["count"], 2)
+        self.assertEqual([a["name"] for a in active_acc["accounts"]], ["Cash", "NullVis"])
+
+        all_acc = json.loads(self.cli("accounts", ab_path, "--all"))
+        self.assertEqual(all_acc["count"], 5)
+        by_name = {a["name"]: a for a in all_acc["accounts"]}
+        self.assertEqual(by_name["ClosedCredit"]["visibility"], 1)
+        self.assertEqual(by_name["ArchivedHidden"]["visibility"], 1)
+        self.assertEqual(by_name["Cash"]["visibility"], 0)
+        self.assertIsNone(by_name["NullVis"]["visibility"])
+
+        self.assertEqual(len(list(csv.reader(io.StringIO(self.cli("accounts", ab_path, "--format", "csv"))))), 4)
+        self.assertEqual(len(list(csv.reader(io.StringIO(self.cli("accounts", ab_path, "--active-only", "--format", "csv"))))), 3)
+        self.assertEqual(len(list(csv.reader(io.StringIO(self.cli("accounts", ab_path, "--all", "--format", "csv"))))), 6)
+
+        conflict = subprocess.run(
+            [sys.executable, "-X", "utf8", bohe_ab.__file__, "accounts", ab_path, "--active-only", "--all"],
+            cwd=self.tmp, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(conflict.returncode, 2)
+
+        q = json.loads(self.cli("query", ab_path, "SELECT name FROM active_accounts ORDER BY name"))
+        self.assertEqual(q["rows"], [{"name": "Cash"}, {"name": "NullVis"}])
+
+        spec = json.loads(self.cli("help", "--json"))
+        self.assertIn("active_accounts", spec["databases"]["analysis"]["views"])
+        self.assertIn("account_visibility", spec["conventions"])

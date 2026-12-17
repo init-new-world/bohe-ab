@@ -25,7 +25,7 @@ from decimal import Decimal, ROUND_HALF_UP
 DB_PATH = "data/work/account_book_work.db"
 VERSIONS = {"dataDirVersion": 2, "accountBookVersion": 3, "workDatabaseVersion": 52}
 SCALE = 1_000_000
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 REPO_SLUG = "init-new-world/bohe-ab"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 
@@ -151,7 +151,7 @@ CREATE TABLE accounts(
   id TEXT PRIMARY KEY, name TEXT, currency TEXT, hidden INTEGER, kind INTEGER,
   opening_micro INTEGER, balance_micro INTEGER, base_balance_micro INTEGER,
   expected_count INTEGER, expected_in_micro INTEGER, expected_out_micro INTEGER,
-  balance_time INTEGER);
+  balance_time INTEGER, visibility INTEGER);
 CREATE TABLE transactions(
   id TEXT PRIMARY KEY NOT NULL, posted_at INTEGER, day TEXT NOT NULL, stat_month TEXT NOT NULL,
   type INTEGER NOT NULL CHECK(type IN (1,2,3)), subtype INTEGER,
@@ -177,6 +177,8 @@ CREATE VIEW account_flows AS SELECT * FROM account_entries WHERE account_id IN (
 CREATE VIEW unresolved_accounts AS SELECT * FROM account_entries WHERE account_id NOT IN (SELECT id FROM accounts);
 CREATE VIEW included AS
   SELECT * FROM transactions WHERE recorded=1 AND hidden=0;
+CREATE VIEW active_accounts AS
+  SELECT * FROM accounts WHERE coalesce(hidden,0)=0 AND coalesce(visibility,0)=0;
 CREATE VIEW monthly AS
   SELECT stat_month AS month, count(*) AS rows,
     sum(CASE WHEN type=2 THEN base_micro ELSE 0 END) AS income_micro,
@@ -216,7 +218,8 @@ QUERIES = {
     "categories": """SELECT id,CASE WHEN parentId>0 THEN parentId END,name,type,
                      nTransactionCount,micro(nTotalAmount) FROM Category""",
     "accounts": """SELECT id,name,currencyCode,isHidden,kind,micro(balance),micro(nRealBalance),
-                 micro_round(nBaseRealBalance),nNumTransactions,micro(nFlowin),micro(nFlowout),balanceTime FROM Account""",
+                 micro_round(nBaseRealBalance),nNumTransactions,micro(nFlowin),micro(nFlowout),
+                 balanceTime,visibility FROM Account""",
     "transactions": """SELECT id,datePosted,printf('%04d-%02d-%02d',nYear,nMonth+1,nDay),
           printf('%04d-%02d',nStatYear,nStatMonth+1),type,subtype,
           categoryId,nCategoryName,CASE WHEN nParentCategoryId>0 THEN nParentCategoryId END,
@@ -267,8 +270,8 @@ def build(src, dst, metadata):
     stats = {}
     require(not dst.execute("SELECT 1 FROM unresolved_accounts WHERE delta_micro IS NOT 0 LIMIT 1").fetchone(),
             "无法匹配账户的交易含非零账户变动，请先复核")
-    for table in ("transactions", "included", "monthly", "categories", "accounts", "account_flows",
-                  "unresolved_accounts", "links"):
+    for table in ("transactions", "included", "monthly", "categories", "accounts", "active_accounts",
+                  "account_flows", "unresolved_accounts", "links"):
         stats[table] = dst.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     require(stats["transactions"] == src.execute("SELECT count(*) FROM UserTransaction").fetchone()[0],
             "交易数不一致")
@@ -739,10 +742,14 @@ def cmd_transactions(args):
 def cmd_accounts(args):
     _, _, _, _, _, dst, _ = build_analysis(args.source, args.book)
     with closing(dst):
-        where_sql = "WHERE hidden = 0" if args.active_only else ""
+        if args.active_only:
+            sql = "SELECT * FROM active_accounts ORDER BY kind, name, id"
+        elif args.all:
+            sql = "SELECT * FROM accounts ORDER BY coalesce(visibility, 0), hidden, kind, name, id"
+        else:
+            sql = "SELECT * FROM accounts WHERE coalesce(visibility, 0) = 0 ORDER BY hidden, kind, name, id"
         dst.row_factory = sqlite3.Row
-        rows = [dict(row) for row in dst.execute(
-            f"SELECT * FROM accounts {where_sql} ORDER BY hidden, kind, name, id")]
+        rows = [dict(row) for row in dst.execute(sql)]
         if args.format == "jsonl":
             emit_jsonl(rows)
             return
@@ -1147,6 +1154,7 @@ AGENT_GUIDE = {
         "transaction_types": {"1": "expense", "2": "income", "3": "transfer"},
         "expense_sign": "expenses are negative in base_micro; positive type=1 rows are expense offsets (refunds/reimbursements)",
         "included_filter": "summary reports count rows where recorded=1 AND hidden=0; transactions returns all rows unless --included-only is set",
+        "account_visibility": "accounts.visibility=0 means normal and non-zero (e.g. 1) means deleted/archived; accounts.hidden=1 means hidden from asset totals. Analysis DB retains all accounts for historical reconciliation; active_accounts view and 'bohe accounts --active-only' require hidden=0 AND visibility=0, while default 'bohe accounts' filters visibility=0 (pass --all to include deleted/archived accounts)",
         "date_fields": {
             "day": "accounting date YYYY-MM-DD (nYear, nMonth+1, nDay)",
             "stat_month": "statistics month YYYY-MM (nStatYear, nStatMonth+1)",
@@ -1165,6 +1173,7 @@ AGENT_GUIDE = {
             "tables": ["metadata", "categories", "accounts", "transactions", "links"],
             "views": {
                 "included": "transactions where recorded=1 AND hidden=0",
+                "active_accounts": "accounts where hidden=0 AND visibility=0 (excludes hidden and deleted/archived accounts)",
                 "monthly": "monthly income/gross_expense/offset/expense/net/transfer_rows",
                 "category_monthly": "monthly category breakdown",
                 "account_entries": "per-account cash flow entries (includes transfers)",
@@ -1255,6 +1264,7 @@ def format_all_help(parser, subparsers_map):
         f"- 金额单位：{AGENT_GUIDE['conventions']['amount_unit']}",
         f"- 交易类型：1=支出(expense)，2=收入(income)，3=转账(transfer)；{AGENT_GUIDE['conventions']['expense_sign']}",
         f"- 统计口径：{AGENT_GUIDE['conventions']['included_filter']}",
+        f"- 账户状态：accounts.visibility=0 为正常、非零（如 1）为已删除/归档，hidden=1 为隐藏账户；bohe accounts 默认排除已删除/归档账户（--active-only 仅保留活跃账户，--all 返回全量），SQL 可直接查 active_accounts 视图",
         f"- 日期字段：day=记账日(YYYY-MM-DD)，stat_month=统计月(YYYY-MM)；--date-field 默认 day",
         f"- 隐私保护：{AGENT_GUIDE['conventions']['privacy']}",
         "",
@@ -1342,10 +1352,12 @@ def build_subcommand_parser():
     p_tx.add_argument("--format", choices=("jsonl", "json", "csv"), default="jsonl", help="输出格式（默认 jsonl）")
     p_tx.set_defaults(handler=cmd_transactions)
 
-    p_acc = add_sub("accounts", "读取账户列表与余额")
+    p_acc = add_sub("accounts", "读取账户列表与余额（默认排除已删除/归档账户）")
     p_acc.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     p_acc.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
-    p_acc.add_argument("--active-only", action="store_true", help="过滤隐藏账户（hidden=0）")
+    acc_scope = p_acc.add_mutually_exclusive_group()
+    acc_scope.add_argument("--active-only", action="store_true", help="仅显示活跃账户（hidden=0 且 visibility=0）")
+    acc_scope.add_argument("--all", action="store_true", help="包含已删除/归档账户（visibility!=0，与分析库 accounts 全表一致）")
     p_acc.add_argument("--format", choices=("json", "jsonl", "csv"), default="json", help="输出格式（默认 json）")
     p_acc.set_defaults(handler=cmd_accounts)
 
