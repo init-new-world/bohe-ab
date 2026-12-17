@@ -1,0 +1,56 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check tag and run offline tests
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          test "v$version" = "$GITHUB_REF_NAME"
+          python3 -m unittest -v
+      - name: Build distributions and test the installed command
+        run: |
+          python3 -m venv "$RUNNER_TEMP/builder"
+          source "$RUNNER_TEMP/builder/bin/activate"
+          echo 'uv==0.13.17 --hash=sha256:e7e1c02b0855c86a7c13c35eaf41392b81d94de407e325d34a3e1ab733edfc32' | python -m pip install --require-hashes --only-binary=:all: -r -
+          uv build --no-sources
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS
+          export UV_TOOL_DIR="$RUNNER_TEMP/tools" UV_TOOL_BIN_DIR="$RUNNER_TEMP/bin"
+          uv tool install --offline ./*.whl
+          test "$("$UV_TOOL_BIN_DIR/bohe-ab" --version)" = "bohe-ab ${GITHUB_REF_NAME#v}"
+      - name: Publish wheel, source and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          wheel=$(basename dist/*.whl)
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$wheel"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          薄荷记账 Android 版 .ab 备份离线解析器。支持格式 2 / 3 / 52，报表使用人民币本位币。Python 3.11+，无第三方运行依赖。
+
+          ### 用 uv 安装
+
+              uv tool install $url
+              bohe-ab --version
+              bohe-ab "backup.ab" --check
+
+          ### 用 uvx 临时运行
+
+              uvx --from $url bohe-ab "backup.ab" --summary
+
+          SHA256SUMS 包含 wheel 和 Python 源码包的 SHA-256 校验值。
+          EOF
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "bohe-ab $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" dist/*.whl dist/*.tar.gz dist/SHA256SUMS

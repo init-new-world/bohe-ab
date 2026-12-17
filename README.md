@@ -6,6 +6,25 @@ Offline Python CLI for Bohe bookkeeping backups. No runtime dependencies or netw
 
 ## 快速开始
 
+从 [GitHub Release](https://github.com/init-new-world/bohe-ab/releases/tag/v0.1.1) 安装预构建的 wheel。需要 [uv](https://docs.astral.sh/uv/getting-started/installation/)，无需克隆仓库。当前通过 GitHub 分发，请使用完整的 wheel 链接。
+
+```sh
+uv tool install https://github.com/init-new-world/bohe-ab/releases/download/v0.1.1/bohe_ab-0.1.1-py3-none-any.whl
+bohe-ab --version
+bohe-ab "backup.ab" --check
+bohe-ab "backup.ab" --summary
+```
+
+也可以用 `uvx` 临时运行，适合脚本和 Agent。
+
+```sh
+uvx --from https://github.com/init-new-world/bohe-ab/releases/download/v0.1.1/bohe_ab-0.1.1-py3-none-any.whl bohe-ab "backup.ab" --summary
+```
+
+如果终端提示找不到命令，运行 `uv tool update-shell` 并重新打开终端。升级时可用 `uv tool install --reinstall` 加上新版 wheel 链接。每个版本的下载页都附有 SHA256SUMS。
+
+### 直接运行或从源码安装
+
 需要 Python 3.11+，且内置 SQLite 支持 `serialize` 和 `deserialize`。下载仓库的 [bohe_ab.py](bohe_ab.py) 即可运行。
 
 ```sh

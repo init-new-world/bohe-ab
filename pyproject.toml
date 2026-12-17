@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bohe-ab"
-version = "0.1.0"
+version = "0.1.1"
 description = "Read Bohe (薄荷记账) .ab backups offline and export SQLite, CSV, JSON or JSONL"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,6 +14,7 @@ dependencies = []
 
 [project.urls]
 Repository = "https://github.com/init-new-world/bohe-ab"
+Releases = "https://github.com/init-new-world/bohe-ab/releases"
 
 [project.scripts]
 bohe-ab = "bohe_ab:main"

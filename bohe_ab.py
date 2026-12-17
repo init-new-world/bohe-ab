@@ -313,6 +313,7 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(prog="bohe-ab", description="只读解析薄荷记账 .ab，生成已核对的 SQLite 分析库与月报")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.1.1")
     parser.add_argument("source", type=Path, help=".ab 文件，或备份目录")
     parser.add_argument("--book", help="目录模式下指定文件名末尾的账本 ID 前缀")
     default = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local/share")) / "BoheAB"
